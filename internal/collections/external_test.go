@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
@@ -125,6 +126,208 @@ func TestExternalListSources(t *testing.T) {
 	p, err := e2.svc.Preview(e2.ctx, spec("t", "mixed", []core.CollectionSource{{Kind: "traktList", URL: "https://trakt.tv/users/alice/lists/greats"}}), 60)
 	if err != nil || !strings.Contains(strings.Join(p.Warnings, " "), "client ID") {
 		t.Fatalf("trakt without a client id: %+v %v", p, err)
+	}
+}
+
+func TestMDBListPaginationAndPartialErrors(t *testing.T) {
+	var rateLimitedCalls int
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		offset := q.Get("offset")
+		switch r.URL.Path {
+		case "/lists/bob/paged/json":
+			// Page size is 2 in test. Page 1 returns 2 items; page 2 overlaps 1 item and adds 1; page 3 returns 1 item (< limit) and terminates.
+			switch offset {
+			case "0":
+				fmt.Fprint(w, `[{"id":101,"title":"Space Saga","mediatype":"movie","release_year":1977},
+					{"id":104,"title":"Cyborg Hunter","mediatype":"movie","release_year":1982}]`)
+			case "2":
+				fmt.Fprint(w, `[{"id":104,"title":"Cyborg Hunter","mediatype":"movie","release_year":1982},
+					{"id":108,"title":"Knight Returns","mediatype":"movie","release_year":2008}]`)
+			case "4":
+				fmt.Fprint(w, `[{"id":509,"title":"Space Show","mediatype":"show","release_year":2013}]`)
+			default:
+				t.Errorf("unexpected offset %q for paged list", offset)
+				fmt.Fprint(w, `[]`)
+			}
+		case "/lists/bob/repeated/json":
+			// Upstream ignores offset and repeats the same full page forever.
+			fmt.Fprint(w, `[{"id":101,"title":"Space Saga","mediatype":"movie","release_year":1977},
+				{"id":104,"title":"Cyborg Hunter","mediatype":"movie","release_year":1982}]`)
+		case "/lists/bob/flaky/json":
+			if offset == "0" {
+				fmt.Fprint(w, `[{"id":101,"title":"Space Saga","mediatype":"movie","release_year":1977},
+					{"id":104,"title":"Cyborg Hunter","mediatype":"movie","release_year":1982}]`)
+				return
+			}
+			http.Error(w, "upstream gateway error", http.StatusBadGateway)
+		case "/lists/bob/ratelimited/json":
+			rateLimitedCalls++
+			if offset == "0" {
+				fmt.Fprint(w, `[{"id":101,"title":"Space Saga","mediatype":"movie","release_year":1977},
+					{"id":104,"title":"Cyborg Hunter","mediatype":"movie","release_year":1982}]`)
+				return
+			}
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", time.Now().Add(2*time.Minute).Unix()))
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+		case "/lists/bob/exact/json":
+			// 24 items at pageSize=2 takes 12 full pages + 1 empty probe (> old 10-page cap)
+			// and matches MDBListMaxItems=24 exactly with no incomplete warning.
+			var off int
+			fmt.Sscanf(offset, "%d", &off)
+			if off >= 24 {
+				fmt.Fprint(w, `[]`)
+				return
+			}
+			if off == 22 {
+				fmt.Fprint(w, `[{"id":108,"title":"Knight Returns","mediatype":"movie","release_year":2008},{"id":509,"title":"Space Show","mediatype":"show","release_year":2013}]`)
+				return
+			}
+			id1 := 10000 + off + 1
+			id2 := 10000 + off + 2
+			fmt.Fprintf(w, `[{"id":%d,"title":"Film %d","mediatype":"movie","release_year":2000},{"id":%d,"title":"Film %d","mediatype":"movie","release_year":2000}]`,
+				id1, id1, id2, id2)
+		case "/lists/bob/overflow/json":
+			// Returns 2 new items on every page beyond MDBListMaxItems=24.
+			var off int
+			fmt.Sscanf(offset, "%d", &off)
+			id1 := 20000 + off + 1
+			id2 := 20000 + off + 2
+			fmt.Fprintf(w, `[{"id":%d,"title":"Film %d","mediatype":"movie","release_year":2000},{"id":%d,"title":"Film %d","mediatype":"movie","release_year":2000}]`,
+				id1, id1, id2, id2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ext.Close()
+
+	bases := collections.ExternalBases{MDBList: ext.URL, MDBListPageSize: 2, MDBListMaxItems: 24}
+	e := newEnv(t, withOpts(collections.WithExternalBases(bases), collections.WithUserAgent("Ether/test")))
+	preview := func(listURL string) *core.CollectionPreview {
+		t.Helper()
+		sp := spec("mdblist-test", "mixed", []core.CollectionSource{{Kind: "mdblist", URL: listURL}})
+		sp.Sort, sp.SortDesc = "source", false
+		p, err := e.svc.Preview(e.ctx, sp, 60)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Multi-page pagination with boundary deduplication and natural termination.
+	paged := preview("https://mdblist.com/lists/bob/paged")
+	if got := strings.Join(titlesOf(paged), ","); got != "Space Saga,Cyborg Hunter,Knight Returns,Space Show" {
+		t.Fatalf("paged mdblist: got %q, warnings=%v", got, paged.Warnings)
+	}
+	if len(paged.Warnings) != 0 {
+		t.Fatalf("paged mdblist unexpected warnings: %v", paged.Warnings)
+	}
+
+	// 2. Repeated page (upstream ignores offset) produces an explicit incomplete warning.
+	rep := preview("https://mdblist.com/lists/bob/repeated")
+	if got := strings.Join(titlesOf(rep), ","); got != "Space Saga,Cyborg Hunter" {
+		t.Fatalf("repeated mdblist items: got %q", got)
+	}
+	if !strings.Contains(strings.Join(rep.Warnings, " "), "repeated prior items") {
+		t.Fatalf("repeated mdblist should report incomplete warning, got %v", rep.Warnings)
+	}
+
+	// 3. Page > 1 failure retains page 1 items and reports incomplete warning.
+	flaky := preview("https://mdblist.com/lists/bob/flaky")
+	if got := strings.Join(titlesOf(flaky), ","); got != "Space Saga,Cyborg Hunter" {
+		t.Fatalf("flaky mdblist items: got %q", got)
+	}
+	if !strings.Contains(strings.Join(flaky.Warnings, " "), "incomplete: page 2 failed") {
+		t.Fatalf("flaky mdblist should report page 2 failure warning, got %v", flaky.Warnings)
+	}
+
+	// 4. Exact-cap list spanning >10 pages completes without an incomplete warning.
+	exact := preview("https://mdblist.com/lists/bob/exact")
+	if got := strings.Join(titlesOf(exact), ","); got != "Knight Returns,Space Show" {
+		t.Fatalf("exact-cap mdblist items: got %q, warnings=%v", got, exact.Warnings)
+	}
+	if strings.Contains(strings.Join(exact.Warnings, " "), "incomplete") {
+		t.Fatalf("exact-cap mdblist should not report incomplete warning, got %v", exact.Warnings)
+	}
+
+	// 5. Exceeding the item cap reports an explicit incomplete warning.
+	overflow := preview("https://mdblist.com/lists/bob/overflow")
+	if !strings.Contains(strings.Join(overflow.Warnings, " "), "exceeds 24 items") {
+		t.Fatalf("overflow mdblist should report item cap warning, got %v", overflow.Warnings)
+	}
+
+	// 6. Rate limit (HTTP 429) on page > 1 stops paging and retains earlier items.
+	limited := preview("https://mdblist.com/lists/bob/ratelimited")
+	if got := strings.Join(titlesOf(limited), ","); got != "Space Saga,Cyborg Hunter" {
+		t.Fatalf("rate-limited mdblist items: got %q", got)
+	}
+	if !strings.Contains(strings.Join(limited.Warnings, " "), "rate limited") {
+		t.Fatalf("rate-limited mdblist should report rate-limit warning, got %v", limited.Warnings)
+	}
+	if rateLimitedCalls != 2 {
+		t.Fatalf("rate-limited mdblist made %d requests, want 2 (stop immediately on 429)", rateLimitedCalls)
+	}
+}
+
+func TestMDBListDefaultPageSizeOver1000Items(t *testing.T) {
+	var requests []string
+	ext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		requests = append(requests, q.Get("limit")+":"+q.Get("offset"))
+		if r.URL.Path != "/lists/bob/large/json" {
+			http.NotFound(w, r)
+			return
+		}
+		var off, lim int
+		fmt.Sscanf(q.Get("offset"), "%d", &off)
+		fmt.Sscanf(q.Get("limit"), "%d", &lim)
+		const total = 1617
+		if off >= total {
+			fmt.Fprint(w, `[]`)
+			return
+		}
+		end := off + lim
+		if end > total {
+			end = total
+		}
+		var b strings.Builder
+		b.WriteByte('[')
+		for i := off; i < end; i++ {
+			if i > off {
+				b.WriteByte(',')
+			}
+			switch i {
+			case 0:
+				b.WriteString(`{"id":101,"title":"Space Saga","mediatype":"movie","release_year":1977}`)
+			case total - 1:
+				b.WriteString(`{"id":108,"title":"Knight Returns","mediatype":"movie","release_year":2008}`)
+			default:
+				fmt.Fprintf(&b, `{"id":%d,"title":"Film %d","mediatype":"movie","release_year":2000}`, 50000+i, i)
+			}
+		}
+		b.WriteByte(']')
+		fmt.Fprint(w, b.String())
+	}))
+	defer ext.Close()
+
+	e := newEnv(t, withOpts(
+		collections.WithExternalBases(collections.ExternalBases{MDBList: ext.URL}),
+		collections.WithUserAgent("Ether/test"),
+	))
+	sp := spec("mdblist-large", "mixed", []core.CollectionSource{{Kind: "mdblist", URL: "https://mdblist.com/lists/bob/large"}})
+	sp.Sort, sp.SortDesc = "source", false
+	p, err := e.svc.Preview(e.ctx, sp, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(p.Warnings, " "), "incomplete") {
+		t.Fatalf("1617-item mdblist unexpected incomplete warning: %v", p.Warnings)
+	}
+	if got := strings.Join(titlesOf(p), ","); got != "Space Saga,Knight Returns" {
+		t.Fatalf("1617-item mdblist matched titles = %q, want both first and last page matches", got)
+	}
+	if got := strings.Join(requests, ","); got != "1000:0,1000:1000" {
+		t.Fatalf("1617-item mdblist requests = %q, want 1000:0,1000:1000", got)
 	}
 }
 

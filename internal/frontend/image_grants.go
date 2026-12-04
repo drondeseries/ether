@@ -2,9 +2,15 @@ package frontend
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"github.com/braedonsaunders/ether/internal/core"
 	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
 )
 
 var ErrImageBatchLimit = errors.New("frontend: invalid artwork batch")
@@ -19,8 +25,10 @@ type ImageGrantRequest struct {
 	Image      Image
 }
 
-// ImageGrants issues and validates short-lived opaque image capabilities.
+// ImageGrants issues and validates signed, stateless opaque image capabilities.
 // Serve requires a capability, even when the client cannot send account tokens.
+// Revoke is retained as a documented no-op for callers; serve-time checks
+// enforce viewer status and current item/channel/image policy on every read.
 type ImageGrants interface {
 	Issue(context.Context, ImageGrantRequest) (string, error)
 	Revoke(context.Context, string, string) error
@@ -30,7 +38,8 @@ type ImageGrants interface {
 // ImageBatchRequest requests primary artwork for a page of items. At most 50
 // distinct keys and 256 input keys are accepted; duplicates are removed in
 // first-occurrence order. Empty Kinds selects poster. Person and channel
-// images are deliberately excluded and must use their scoped single grant.
+// images are deliberately excluded. Portraits use PersonImageGrantBatch or a
+// scoped single grant; channel images use a scoped single grant.
 type ImageBatchRequest struct {
 	Credential string
 	Device     core.Device
@@ -56,9 +65,33 @@ type ImageGrantBatch interface {
 	IssueBatch(context.Context, ImageBatchRequest) ([]ImageBatchItem, error)
 }
 
+// PublicArtwork lists title artwork an unauthenticated image request may
+// be served: artwork of a title visible to every active viewer under
+// current policy (sections, content ratings, the owner's content policy
+// and inherited show rules). ok is false when the title is missing,
+// hidden from any viewer, or not a plain title (collections, playlists
+// and extras are never public). reader is a real active viewer the bytes
+// may be read as — every viewer passed, so any of them may read — and is
+// never a requester identity: there is none. Implementations cache the
+// intersection per policy epoch, so a restriction change takes effect
+// without waiting for a TTL.
+type PublicArtwork interface {
+	PublicArtwork(ctx context.Context, device core.Device, item core.RatingKey) (images []Image, reader *core.Viewer, ok bool, err error)
+}
+
+// PublicImageServer is the optional image-grant extension that serves
+// one PublicArtwork-selected image to a request with no credential. It
+// re-checks public visibility and that the image belongs to the item
+// before writing bytes, mirroring Serve's re-authorization.
+type PublicImageServer interface {
+	ServePublic(http.ResponseWriter, *http.Request, core.Device, core.RatingKey, Image)
+}
+
 // ImagePageRequest signs artwork for titles the caller has already authorized
 // for this page. The signer does not write a grant row.
 type ImagePageRequest struct {
+	Ranked     map[core.RatingKey]int
+	RankedWide bool
 	Credential string
 	Device     core.Device
 	Titles     []core.Title
@@ -66,9 +99,23 @@ type ImagePageRequest struct {
 }
 
 // ImagePageSigner is the list path for image URLs. Serve still rechecks the
-// credential, expiry, revocation and current artwork policy.
+// active viewer and current artwork policy on every read.
 type ImagePageSigner interface {
 	SignPage(context.Context, ImagePageRequest) ([]ImageBatchItem, error)
+}
+
+// ImagePageRenewal re-arms images SignPage sealed earlier, for Credential.
+// Items are SignPage results, unchanged.
+type ImagePageRenewal struct {
+	Credential string
+	Device     core.Device
+	Items      []ImageBatchItem
+}
+
+// ImagePageRenewer is an optional listing-cache extension for implementations
+// whose page image tokens require periodic renewal.
+type ImagePageRenewer interface {
+	RenewPage(context.Context, ImagePageRenewal) error
 }
 
 // ItemArtwork is an optional cache-only authorization path for issuing grid
@@ -83,7 +130,9 @@ type PageArtwork interface {
 }
 
 // ItemArtworkPage authorizes and lists artwork for one grid in a batch.
-// SignPage uses it so a home page does not load each title on its own.
+// Present keys have authoritative listings (including empty listings); missing
+// keys must not be granted. SignPage and IssueBatch use it without falling back
+// to scalar authorization for missing keys or errors.
 type ItemArtworkPage interface {
 	ItemArtworkPage(context.Context, *core.Viewer, core.Device, []core.RatingKey) (map[core.RatingKey][]Image, error)
 }
@@ -100,13 +149,72 @@ func WithArtworkTitle(ctx context.Context, title *core.Title) context.Context {
 }
 
 // ArtworkTitle returns the title stored by WithArtworkTitle when it is the
-// requested key.
+// requested key, else the one this request read as a row (ArtworkRows).
 func ArtworkTitle(ctx context.Context, key core.RatingKey) (*core.Title, bool) {
 	title, _ := ctx.Value(artworkTitleKey{}).(*core.Title)
-	if title == nil || title.Key != key {
-		return nil, false
+	if title != nil && title.Key == key {
+		return title, true
 	}
-	return title, true
+	if rows := ArtworkRowsFrom(ctx); rows != nil {
+		if t, ok := rows.Get(key); ok {
+			return &t, true
+		}
+	}
+	return nil, false
+}
+
+// ArtworkRows holds the titles an artwork request read as visibility rows:
+// the row, with the facts the viewer's policy reads, and no credits. Only a
+// request that never lists credited people's portraits (a grant of a
+// title's own images: poster, art, logo...) reads titles this way; its
+// authorization and its image read then share them (ArtworkRows).
+type ArtworkRows struct {
+	mu     sync.Mutex
+	titles map[core.RatingKey]core.Title
+}
+
+// Put records a title the request judged.
+func (r *ArtworkRows) Put(t core.Title) {
+	if r == nil || t.Key == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.titles == nil {
+		r.titles = map[core.RatingKey]core.Title{}
+	}
+	r.titles[t.Key] = t
+}
+
+// Get returns a title the request recorded.
+func (r *ArtworkRows) Get(key core.RatingKey) (core.Title, bool) {
+	if r == nil {
+		return core.Title{}, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t, ok := r.titles[key]
+	return t, ok
+}
+
+type artworkRowsKey struct{}
+
+// WithArtworkRows marks ctx as an artwork request that lists no credited
+// people's portraits (ArtworkRows).
+func WithArtworkRows(ctx context.Context) context.Context {
+	if ArtworkRowsFrom(ctx) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, artworkRowsKey{}, &ArtworkRows{})
+}
+
+// ArtworkRowsFrom returns WithArtworkRows' holder, or nil.
+func ArtworkRowsFrom(ctx context.Context) *ArtworkRows {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(artworkRowsKey{}).(*ArtworkRows)
+	return r
 }
 
 // LibraryCollagePrefix marks a generated library-view collage. The remainder
@@ -117,4 +225,43 @@ const LibraryCollagePrefix = "library-collage/"
 // the view GUID. A change in the child posters produces a different image.
 type LibraryCollageSource interface {
 	LibraryCollage(context.Context, *Viewer, Device, string) (Image, error)
+}
+
+// LibraryLiveThumbPrefix marks a proxied plugin-library live-item thumbnail.
+// The remainder is an opaque hash scoped to the library view in Image.Subject.
+const LibraryLiveThumbPrefix = "library-live/"
+
+// LibraryLiveThumbAuthorizer checks that viewer may access a live thumbnail in
+// viewID and returns the verified upstream URL for Ether's image proxy to fetch.
+type LibraryLiveThumbAuthorizer interface {
+	AuthorizeLibraryLiveThumb(ctx context.Context, viewer *Viewer, viewID string, path string) (string, error)
+}
+
+// ViewerAvatarPrefix marks a viewer's Plex account or Plex Home profile avatar.
+// The remainder is an opaque hash of the avatar URL; the raw upstream URL never
+// appears in wire artwork descriptors or signed grants.
+const ViewerAvatarPrefix = "viewer-avatar/"
+
+// ViewerAvatarImage returns the shared artwork descriptor for a Plex-linked
+// viewer's avatar, or false when the viewer has no Plex link or valid avatar URL.
+func ViewerAvatarImage(v *Viewer) (Image, bool) {
+	if v == nil || v.ID <= 0 || v.PlexID <= 0 {
+		return Image{}, false
+	}
+	raw := strings.TrimSpace(v.Thumb)
+	if raw == "" {
+		return Image{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return Image{}, false
+	}
+	sum := sha256.Sum256([]byte("viewer-avatar-v1\x00" + raw))
+	digest := hex.EncodeToString(sum[:16])
+	return Image{
+		Kind:    ImagePerson,
+		Path:    ViewerAvatarPrefix + digest,
+		Tag:     digest,
+		Subject: "viewer:" + strconv.FormatInt(v.ID, 10),
+	}, true
 }

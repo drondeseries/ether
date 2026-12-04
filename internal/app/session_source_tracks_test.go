@@ -50,7 +50,7 @@ func TestSourceTrackAdmissionThroughAppPreferences(t *testing.T) {
 	prefs := experience.TrackPreferences{Source: fakeSessionTrackPrefs{}}
 	var selected core.DecideOptions
 	var selectedAudio, selectedSubtitle bool
-	b, err := sessions.NewBroker(sessions.BrokerDeps{Playback: pb, Transcoder: activityTranscoder{}, Progress: activityProgress{}, Events: events, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+	b, err := sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy, Playback: pb, Transcoder: activityTranscoder{}, Progress: activityProgress{}, Events: events, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
 		return &core.Title{Key: key}, nil
 	}, SelectScopedTracks: func(ctx context.Context, viewer *core.Viewer, _ core.Device, title *core.Title, info core.MediaInfo, opts core.DecideOptions, audioSet, subtitleSet bool) (core.DecideOptions, error) {
 		selectedAudio, selectedSubtitle = audioSet, subtitleSet
@@ -63,20 +63,20 @@ func TestSourceTrackAdmissionThroughAppPreferences(t *testing.T) {
 	}
 	defer b.Close(ctx)
 	viewer := &core.Viewer{ID: 1}
-	audio, subtitle := 1, 2
-	request := frontend.PlanRequest{Viewer: viewer, Device: core.Device{ID: "explicit"}, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{AudioOrdinal: &audio, SubtitleStreamIndex: &subtitle, Options: core.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}}}
+	audio, subtitle := 1, 0
+	request := frontend.PlanRequest{Viewer: viewer, Device: core.Device{ID: "explicit"}, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{AudioOrdinal: &audio, SubtitleOrdinal: &subtitle, Options: core.DecideOptions{DirectPlay: true, AudioStream: -1, SubtitleStream: -1}}}
 	if _, err := b.Plan(ctx, request); err != nil || !selectedAudio || !selectedSubtitle || selected.AudioStream != 3 || selected.SubtitleStream != 2 {
 		t.Fatalf("explicit audio=%v subtitle=%v opts=%+v err=%v", selectedAudio, selectedSubtitle, selected, err)
 	}
 	off := -1
 	request.Device.ID = "off"
 	request.Intent.AudioOrdinal = nil
-	request.Intent.SubtitleStreamIndex = &off
+	request.Intent.SubtitleOrdinal = &off
 	if _, err := b.Plan(ctx, request); err != nil || selectedAudio || !selectedSubtitle || selected.SubtitleStream != -1 {
 		t.Fatalf("subtitle off audio=%v subtitle=%v opts=%+v err=%v", selectedAudio, selectedSubtitle, selected, err)
 	}
 	request.Device.ID = "preferences"
-	request.Intent.SubtitleStreamIndex = nil
+	request.Intent.SubtitleOrdinal = nil
 	if _, err := b.Plan(ctx, request); err != nil || selectedAudio || selectedSubtitle || selected.AudioStream != 1 || selected.SubtitleStream != 2 {
 		t.Fatalf("saved preferences audio=%v subtitle=%v opts=%+v err=%v", selectedAudio, selectedSubtitle, selected, err)
 	}

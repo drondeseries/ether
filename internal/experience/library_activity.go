@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -53,14 +54,19 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 	if err != nil {
 		return nil, err
 	}
+	limit = activityLimit(limit)
 	lib, err := s.activityLibrary(v, viewID)
 	if err != nil {
+		if viewID != "" && errors.Is(err, core.ErrNotFound) && s.d.PluginLibraries != nil {
+			if plib, _, perr := s.publishedLibraryByViewID(ctx, v, viewID); perr == nil && plib.Source == core.LibraryPlugin {
+				return s.latestFromPluginLibrary(ctx, v, plib, limit)
+			}
+		}
 		return nil, err
 	}
 	if s.d.Browse == nil || s.d.AddedTimes == nil {
 		return nil, core.ErrNotAvailable
 	}
-	limit = activityLimit(limit)
 	var result []frontend.LatestItem
 	libraries := s.libraries()
 	if lib != nil {
@@ -155,6 +161,38 @@ func (s *Service) latestAdded(ctx context.Context, viewer *core.Viewer, _ core.D
 		result = result[:limit]
 	}
 	return result, nil
+}
+
+// latestFromPluginLibrary returns the newest root items in one published plugin
+// library in O(limit) SQL via the plugin item store's added_at index.
+func (s *Service) latestFromPluginLibrary(ctx context.Context, v *core.User, lib core.Library, limit int) ([]frontend.LatestItem, error) {
+	q := frontend.ItemQuery{
+		Sort:    core.SortAdded,
+		Desc:    true,
+		Limit:   limit,
+		NoTotal: true,
+	}
+	if playedOnly, filterPlayed := frontend.LatestPlayedFilter(ctx); filterPlayed {
+		q.Watched = &playedOnly
+	}
+	page, err := s.pluginLibraryItems(ctx, v, lib, q)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]frontend.LatestItem, 0, len(page.Items))
+	for i := range page.Items {
+		item := page.Items[i]
+		var addedAt *time.Time
+		if item.PluginAddedAt > 0 {
+			t := time.Unix(item.PluginAddedAt, 0).UTC()
+			addedAt = &t
+		} else if !item.AddedAt.IsZero() {
+			t := item.AddedAt
+			addedAt = &t
+		}
+		out = append(out, frontend.LatestItem{Title: item, AddedAt: addedAt})
+	}
+	return out, nil
 }
 
 // UnplayedEpisodeCounts is the aired-episode badge for a list of shows and
@@ -253,11 +291,20 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 		if len(states) < processed {
 			return page, errors.New("experience: resume state changed during scan")
 		}
+		// The batch's titles and their series in two reads, not one read
+		// (and one hydration) per in-progress title.
+		cached := s.prefetchActivity(ctx, states[processed:])
+		visibility.GetTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+			if t, ok := cached[key]; ok {
+				return &t, nil
+			}
+			return s.d.CachedGet(ctx, key)
+		}
 		for _, status := range states[processed:] {
 			if err = ctx.Err(); err != nil {
 				return page, err
 			}
-			title, err := s.d.CachedGet(ctx, status.Key)
+			title, err := visibility.GetTitle(ctx, status.Key)
 			if errors.Is(err, core.ErrNotFound) {
 				continue
 			}
@@ -306,3 +353,78 @@ func (s *Service) Resume(ctx context.Context, viewer *core.Viewer, _ core.Device
 
 var _ frontend.LibraryActivity = (*Service)(nil)
 var _ frontend.LibraryActivityGrouping = (*Service)(nil)
+
+// prefetchActivity reads the titles of states, and the series of their
+// episodes, in batches; what it misses is read one at a time by the caller.
+func (s *Service) prefetchActivity(ctx context.Context, states []core.WatchStatus) map[core.RatingKey]core.Title {
+	if s.d.CachedGetMany == nil || len(states) == 0 {
+		return nil
+	}
+	keys := make([]core.RatingKey, 0, len(states))
+	for _, st := range states {
+		keys = append(keys, st.Key)
+	}
+	titles, err := s.d.CachedGetMany(ctx, keys)
+	if err != nil {
+		return nil
+	}
+	if titles == nil {
+		titles = make(map[core.RatingKey]core.Title, len(keys))
+	}
+	// Remember negative results too. Deleted or policy-hidden watch rows
+	// must not turn a successful batch into one lookup per missing title.
+	for _, key := range keys {
+		if _, ok := titles[key]; !ok {
+			titles[key] = core.Title{}
+		}
+	}
+	var shows []core.RatingKey
+	seen := map[core.RatingKey]bool{}
+	for _, t := range titles {
+		if t.ShowKey != 0 && !seen[t.ShowKey] {
+			if _, ok := titles[t.ShowKey]; !ok {
+				seen[t.ShowKey] = true
+				shows = append(shows, t.ShowKey)
+			}
+		}
+	}
+	if len(shows) > 0 {
+		if parents, err := s.d.CachedGetMany(ctx, shows); err == nil {
+			for k, t := range parents {
+				titles[k] = t
+			}
+		}
+	}
+	return titles
+}
+
+// NextUp is a watch-state read, independent of discovery home rows.
+func (s *Service) NextUp(ctx context.Context, viewer *core.Viewer, _ core.Device, limit int) ([]core.Title, error) {
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	if s.d.NextUp == nil {
+		return nil, core.ErrNotAvailable
+	}
+	titles, err := s.d.NextUp(ctx, v, activityLimit(limit))
+	if err != nil {
+		return nil, err
+	}
+	// The trusted activity source returns viewer-authorized episodes. Keep
+	// that request's verdict for the immediately following user-data batch.
+	if memo := frontend.RequestMemoFrom(ctx); memo != nil {
+		memo.Mu.Lock()
+		if memo.Viewer != nil && memo.Viewer.ID == v.ID {
+			if memo.Visible == nil {
+				memo.Visible = map[core.RatingKey]bool{}
+			}
+			for _, title := range titles {
+				memo.Visible[title.Key] = true
+			}
+		}
+		memo.Mu.Unlock()
+	}
+	return titles, nil
+}

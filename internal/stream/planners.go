@@ -6,14 +6,167 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/archive"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/par2"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
+
+// nonVideoArchiveHint returns the NZB's non-video hint when archive member
+// selection or non-video archive extraction is requested.
+func (b *builder) nonVideoArchiveHint() (nzb.NonVideoHint, bool) {
+	h, ok := b.rel.doc.NonVideoHint()
+	if !ok {
+		return nzb.NonVideoHint{}, false
+	}
+	if h.Member != "" || h.MemberIndex != nil || nzb.IsNonVideoMIME(h.MIME) {
+		return h, true
+	}
+	return nzb.NonVideoHint{}, false
+}
+
+// chooseNonVideoMember selects a non-directory archive member for a non-video
+// release target (by Member name, MemberIndex, or MIME match rank + size).
+func chooseNonVideoMember(members []archive.Member, hint nzb.NonVideoHint) (*archive.Member, error) {
+	var nonDirs []*archive.Member
+	for i := range members {
+		if !members[i].Dir {
+			nonDirs = append(nonDirs, &members[i])
+		}
+	}
+	if len(nonDirs) == 0 {
+		return nil, fmt.Errorf("%w: archive holds no files", ErrNoPlayableFile)
+	}
+	if want := strings.TrimSpace(hint.Member); want != "" {
+		names := make([]string, len(nonDirs))
+		for i, m := range nonDirs {
+			names[i] = m.Name
+		}
+		idx, ok, ambig := nzb.MatchPathIndex(names, want)
+		if ambig {
+			return nil, fmt.Errorf("stream: archive member %q matched multiple files: %w", want, core.ErrWrongContent)
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: archive holds no member %q: %w", ErrNoPlayableFile, want, core.ErrWrongContent)
+		}
+		if nonDirs[idx].Size <= 0 {
+			return nil, fmt.Errorf("%w: archive member %q is empty", ErrNoPlayableFile, nonDirs[idx].Name)
+		}
+		return nonDirs[idx], nil
+	}
+	if hint.MemberIndex != nil {
+		i := *hint.MemberIndex
+		if i < 0 || i >= len(nonDirs) {
+			return nil, fmt.Errorf("%w: memberIndex %d outside %d members: %w", ErrNoPlayableFile, i, len(nonDirs), core.ErrWrongContent)
+		}
+		if nonDirs[i].Size <= 0 {
+			return nil, fmt.Errorf("%w: archive member %d (%q) is empty", ErrNoPlayableFile, i, nonDirs[i].Name)
+		}
+		return nonDirs[i], nil
+	}
+	var best *archive.Member
+	bestRank := 0
+	for _, m := range nonDirs {
+		if m.Size <= 0 {
+			continue
+		}
+		rank := nzb.NonVideoMatchRank(m.Name, hint.MIME)
+		if rank == 0 {
+			continue
+		}
+		if rank > bestRank || (rank == bestRank && (best == nil || m.Size > best.Size)) {
+			best = m
+			bestRank = rank
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("%w: archive holds no usable %s file (%d members)", ErrNoPlayableFile, hint.MIME, len(nonDirs))
+	}
+	return best, nil
+}
+
+func canHandOffRawArchive(m *archive.Member, streamErr error) bool {
+	if m == nil || m.Encrypted {
+		return false
+	}
+	return errors.Is(streamErr, archive.ErrCompressed) || errors.Is(streamErr, archive.ErrSolid)
+}
+
+// planPlainRaw maps a non-video posted file directly as raw bytes without
+// video-only extension inference.
+func (b *builder) planPlainRaw(ctx context.Context, pf *postedFile) (*plan, error) {
+	seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)
+	if err != nil {
+		return nil, err
+	}
+	if seg.begin != 0 {
+		return nil, fmt.Errorf("stream: first article of %s begins at %d, not zero: %w", pf.Name(), seg.begin, ErrCorrupt)
+	}
+	if !pf.SizeKnown() {
+		last := pf.numSlots() - 1
+		ls, err := b.e.segment(ctx, b.rel, pf, last, b.prio, b.fo)
+		if err != nil {
+			return nil, err
+		}
+		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
+	}
+	name := pf.Name()
+	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+		name = path.Base(seg.name)
+	}
+	size := pf.Size()
+	if size <= 0 {
+		return nil, fmt.Errorf("%w: %s is empty", ErrNoPlayableFile, name)
+	}
+	p := newPlan(b.rel, kindPlain, name, size, []*postedFile{pf}, []volInfo{{size: size, dataSize: size}}, []bool{true})
+	p.rawNonVideo = true
+	return p, p.init()
+}
+
+// planRawArchiveVolumes builds a kindArchiveRaw plan exposing all archive
+// volumes with verified sizes so kindstream.openContainerOverVolumes can
+// extract a compressed or solid non-video member using the shared archive stack.
+func (b *builder) planRawArchiveVolumes(ctx context.Context, vols []*postedFile, format, memberName string, concat bool) (*plan, error) {
+	if err := b.heads(ctx, vols); err != nil {
+		return nil, err
+	}
+	info := make([]volInfo, len(vols))
+	verified := make([]bool, len(vols))
+	var total int64
+	for k, pf := range vols {
+		if !pf.SizeKnown() {
+			last := pf.numSlots() - 1
+			ls, err := b.e.segment(ctx, b.rel, pf, last, b.prio, b.fo)
+			if err != nil {
+				return nil, err
+			}
+			pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
+		}
+		s := pf.Size()
+		if s <= 0 {
+			return nil, fmt.Errorf("stream: %s archive volume %s is empty: %w", format, pf.Name(), ErrCorrupt)
+		}
+		if s > math.MaxInt64-total {
+			return nil, fmt.Errorf("stream: %s archive volume sizes overflow: %w", format, ErrCorrupt)
+		}
+		info[k] = volInfo{size: s, dataSize: s}
+		verified[k] = true
+		total += s
+	}
+	p := newPlan(b.rel, kindArchiveRaw, path.Base(memberName), total, vols, info, verified)
+	p.member = memberName
+	p.rawNonVideo = true
+	p.archiveFormat = format
+	p.archiveConcat = concat
+	return p, p.init()
+}
 
 // planPlain maps a posted video file directly.
 func (b *builder) planPlain(ctx context.Context, pf *postedFile) (*plan, error) {
@@ -37,8 +190,21 @@ func (b *builder) planPlain(ctx context.Context, pf *postedFile) (*plan, error) 
 		pf.learn(last, ls.begin, ls.end(), ls.end(), 0)
 	}
 	name := pf.Name()
-	if (pf.file.Obfuscated || name == "") && seg.name != "" && !nzb.IsObfuscated(seg.name) {
+	if (pf.file.Obfuscated || name == "" || nzb.IsObfuscated(name)) && seg.name != "" && !nzb.IsObfuscated(seg.name) {
 		name = path.Base(seg.name)
+	}
+	if !nzb.IsVideoExt(strings.TrimPrefix(path.Ext(name), ".")) && !isISOName(name) {
+		ext := pf.file.Info.Ext
+		if ext == "" {
+			ext = sniffVideoExt(seg.data)
+		}
+		if ext != "" {
+			if name == "" {
+				name = "video." + ext
+			} else {
+				name = name + "." + ext
+			}
+		}
 	}
 	size := pf.Size()
 	if size <= 0 {
@@ -58,16 +224,45 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 	if err != nil {
 		return nil, err
 	}
-	if f := archive.Detect(head); f != archive.FormatUnknown {
+	switch f := archive.Detect(head); f {
+	case archive.FormatRAR4, archive.FormatRAR5:
+		if len(vols) == 1 {
+			return b.planRAR(ctx, vols)
+		}
+		head2, err := b.sniff(ctx, vols[1])
+		if err != nil {
+			return nil, err
+		}
+		if f2 := archive.Detect(head2); f2 == archive.FormatRAR4 || f2 == archive.FormatRAR5 {
+			return b.planRAR(ctx, vols)
+		}
+		return b.planConcatRAR(ctx, vols)
+	case archive.Format7z:
+		return b.plan7z(ctx, vols)
+	case archive.FormatZIP:
+		return b.planZIP(ctx, vols)
+	case archive.FormatUnknown:
+	default:
 		return nil, fmt.Errorf("stream: %s archive split into plain volumes: %w", f, ErrUnsupported)
-	}
-	ext := vols[0].file.Info.Ext
-	if !nzb.IsVideoExt(ext) && !looksLikeVideo(head) {
-		return nil, fmt.Errorf("%w: split set %s is not a video", ErrNoPlayableFile, vols[0].Name())
 	}
 	name := vols[0].Name()
 	if i := strings.LastIndex(name, "."); i > 0 {
 		name = name[:i]
+	}
+	nvHint, nonVideo := b.rel.doc.NonVideoHint()
+	if nonVideo {
+		matched := nvHint.ExplicitFile || nzb.NonVideoMatchRank(name, nvHint.MIME) > 0
+		if !matched && nvHint.Member != "" {
+			_, matched, _ = nzb.MatchPathIndex([]string{name}, nvHint.Member)
+		}
+		if !matched {
+			return nil, fmt.Errorf("%w: split set %s does not match non-video target", ErrNoPlayableFile, vols[0].Name())
+		}
+	} else {
+		ext := vols[0].file.Info.Ext
+		if !nzb.IsVideoExt(ext) && !strings.EqualFold(ext, "iso") && !looksLikeVideo(head) {
+			return nil, fmt.Errorf("%w: split set %s is not a video", ErrNoPlayableFile, vols[0].Name())
+		}
 	}
 	info := make([]volInfo, len(vols))
 	verified := make([]bool, len(vols))
@@ -79,22 +274,369 @@ func (b *builder) planSplit(ctx context.Context, vols []*postedFile) (*plan, err
 		size += s
 	}
 	p := newPlan(b.rel, kindSplit, name, size, vols, info, verified)
+	p.rawNonVideo = nonVideo
 	return p, p.init()
 }
 
-// planRAR maps the main video inside a store-mode RAR set.
+// planConcatRAR maps the main video inside a single store-mode RAR archive
+// that was byte-split into plain numbered volumes (.rar.001/.rar.002 or
+// .001/.002 where only the first volume carries a RAR header).
+func (b *builder) planConcatRAR(ctx context.Context, vols []*postedFile) (*plan, error) {
+	if err := b.heads(ctx, vols); err != nil {
+		return nil, err
+	}
+	av := make([]archive.Volume, len(vols))
+	info := make([]volInfo, len(vols))
+	verified := make([]bool, len(vols))
+	var total int64
+	for k, pf := range vols {
+		s := pf.Size()
+		if s < 0 || s > math.MaxInt64-total {
+			return nil, fmt.Errorf("stream: split rar size overflows: %w", ErrCorrupt)
+		}
+		av[k] = archive.Volume{R: b.reader(ctx, pf), Size: s}
+		info[k] = volInfo{size: s}
+		verified[k] = true
+		total += s
+	}
+	v, err := archive.ReadRARVolume(archive.NewMultiReader(av), total, b.rarOptionsFor(ctx, vols[0], 0))
+	if err != nil {
+		return nil, fmt.Errorf("stream: split rar %s: %w", vols[0].Name(), err)
+	}
+	if err := b.checkRARVolume(v); err != nil {
+		return nil, err
+	}
+	members, err := archive.ComposeRAR([]*archive.RARVolume{v})
+	if err != nil {
+		return nil, fmt.Errorf("stream: split rar %s: %w", vols[0].Name(), err)
+	}
+	nvHint, nv := b.nonVideoArchiveHint()
+	var m *archive.Member
+	if nv {
+		var merr error
+		m, merr = chooseNonVideoMember(members, nvHint)
+		if merr != nil {
+			return nil, merr
+		}
+	} else {
+		m = b.chooseMember(members)
+		if p, err := b.tryNested(ctx, vols, members, m, true); err != nil {
+			return nil, err
+		} else if p != nil {
+			return p, nil
+		}
+		if m == nil {
+			return nil, fmt.Errorf("%w: rar %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
+		}
+	}
+	makePlan := func(m *archive.Member) (*plan, error) {
+		if m.Encrypted && b.rel.doc.Password() == "" {
+			return nil, archive.ErrPasswordRequired
+		}
+		if err := m.Streamable(); err != nil {
+			if nv && canHandOffRawArchive(m, err) {
+				return b.planRawArchiveVolumes(ctx, vols, "rar", m.Name, true)
+			}
+			return nil, fmt.Errorf("stream: split rar %s: %s: %w", vols[0].Name(), m.Name, err)
+		}
+		resolved, err := resolveConcat([]archive.Member{*m}, vols)
+		if err != nil {
+			return nil, err
+		}
+		rm := resolved[0]
+		volInfos := append([]volInfo(nil), info...)
+		if rm.Encryption != nil {
+			p, err := b.encryptedPlan(ctx, kindRAR, &rm, vols, volInfos)
+			if err == nil && nv {
+				p.rawNonVideo = true
+				p.resolvedMember = true
+			}
+			return p, err
+		}
+		lay := &layout{version: 1}
+		singlePerVol := true
+		for _, x := range rm.Extents {
+			if x.Volume < 0 || x.Volume >= len(vols) {
+				return nil, fmt.Errorf("stream: split rar extent in volume %d of %d: %w", x.Volume, len(vols), ErrCorrupt)
+			}
+			if volInfos[x.Volume].dataSize != 0 {
+				singlePerVol = false
+			} else {
+				volInfos[x.Volume].dataOff, volInfos[x.Volume].dataSize = x.Offset, x.Size
+			}
+			lay.ext = append(lay.ext, extent{inner: lay.size, size: x.Size, vol: x.Volume, off: x.Offset})
+			lay.size += x.Size
+		}
+		p := newPlan(b.rel, kindRAR, path.Base(m.Name), m.Size, vols, volInfos, append([]bool(nil), verified...))
+		p.member = m.Name
+		p.rawNonVideo = nv
+		p.resolvedMember = nv
+		if singlePerVol {
+			return p, p.init()
+		}
+		p.lay = lay
+		return p, nil
+	}
+	p, err := makePlan(m)
+	if err == nil && !nv {
+		b.keepSiblings(p, members, m, makePlan)
+	}
+	if err == nil && !nv && isISOName(p.name) {
+		b.stashDiscs(members, m, makePlan)
+	}
+	return p, err
+}
+
+// regroupSingleRARs recovers multi-volume RAR sets whose volumes each carry a
+// distinct .rar filename (e.g. Movie.001.rar / Movie.002.rar or obfuscated
+// <hash>.rar files), which GroupSets initially splits into 1-volume candidates.
+func (b *builder) regroupSingleRARs(ctx context.Context, cands []candidate) (bool, error) {
+	var singles []*postedFile
+	for _, c := range cands {
+		if c.kind == nzb.KindRAR && len(c.files) == 1 {
+			singles = append(singles, c.files[0])
+		}
+	}
+	if len(singles) < 2 {
+		return false, nil
+	}
+	var set *par2.Set
+	if idx := b.rel.par2IndexFile(); idx != nil {
+		set = b.rel.loadPar2(ctx, b.prio, b.fo, idx)
+	}
+	type probedRAR struct {
+		pf      *postedFile
+		format  archive.Format
+		number  int // -1 unknown
+		first   bool
+		last    bool
+		nameNum int // -1 unknown
+	}
+	segs := make([]*segData, len(singles))
+	_ = b.parallel(ctx, len(singles), func(ctx context.Context, i int) error {
+		seg, err := b.e.segment(ctx, b.rel, singles[i], 0, b.prio, b.fo)
+		if err == nil {
+			segs[i] = seg
+		}
+		return nil
+	})
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	renamed := 0
+	if set != nil {
+		for i, pf := range singles {
+			if segs[i] == nil {
+				continue
+			}
+			if f := identifyByPar2(set, pf, segs[i]); f != nil && b.nameFromPar2(pf, f) {
+				renamed++
+			}
+		}
+		if renamed > 0 {
+			return true, nil
+		}
+	}
+	var rars []probedRAR
+	for i, pf := range singles {
+		seg := segs[i]
+		if seg == nil || seg.begin != 0 {
+			continue
+		}
+		f := archive.Detect(seg.data)
+		if f != archive.FormatRAR4 && f != archive.FormatRAR5 {
+			continue
+		}
+		v, err := b.readCachedRARVolume(ctx, pf, seg.data)
+		if err != nil {
+			continue
+		}
+		multi := v.MultiVolume
+		hasSplitBefore := false
+		hasSplitAfter := false
+		for _, rf := range v.Files {
+			if rf.SplitBefore {
+				multi = true
+				hasSplitBefore = true
+			}
+			if rf.SplitAfter {
+				multi = true
+				hasSplitAfter = true
+			}
+		}
+		if !multi {
+			continue
+		}
+		num := -1
+		if v.Number >= 0 {
+			num = v.Number
+		} else if v.First {
+			num = 0
+		}
+		rars = append(rars, probedRAR{
+			pf:      pf,
+			format:  f,
+			number:  num,
+			first:   v.First || (hasSplitAfter && !hasSplitBefore),
+			last:    hasSplitBefore && !hasSplitAfter && (!v.EndFound || !v.MoreVolumes),
+			nameNum: trailingRARNumber(pf.Name()),
+		})
+	}
+	if len(rars) < 2 {
+		return false, nil
+	}
+	// If RAR4 continuation volumes lack numbers, try their trailing 0x7b end
+	// block when all volumes look streamable.
+	canProbeTails := true
+	for _, r := range rars {
+		if seg, ok := b.e.hot.get(segKey{b.rel.digest, r.pf.segBase}); ok && seg != nil && seg.begin == 0 {
+			if v, err := b.readCachedRARVolume(ctx, r.pf, seg.data); err != nil || b.checkRARVolume(v) != nil {
+				canProbeTails = false
+				break
+			}
+		}
+	}
+	var needTail []int
+	for i, r := range rars {
+		if r.format == archive.FormatRAR4 && r.number < 0 {
+			if r.pf.numSlots() == 1 {
+				if seg, ok := b.e.hot.get(segKey{b.rel.digest, r.pf.segBase}); ok && seg != nil {
+					if n := archive.ReadRAR4TailVolumeNumber(seg.data); n >= 0 {
+						rars[i].number = n
+					}
+				}
+			} else if r.pf.numSlots() > 1 {
+				needTail = append(needTail, i)
+			}
+		}
+	}
+	if canProbeTails && len(needTail) > 0 {
+		_ = b.parallel(ctx, len(needTail), func(ctx context.Context, k int) error {
+			idx := needTail[k]
+			pf := rars[idx].pf
+			msgID := pf.msgID(pf.numSlots() - 1)
+			if msgID == "" {
+				return nil
+			}
+			data, _, err := b.e.bodyPart(ctx, pf, msgID, b.prio, b.fo)
+			if err == nil && len(data) > 0 {
+				if n := archive.ReadRAR4TailVolumeNumber(data); n >= 0 {
+					rars[idx].number = n
+				}
+			}
+			return nil
+		})
+	}
+	allNumbered := true
+	allNameNumbered := true
+	seenNameNum := make(map[int]bool, len(rars))
+	for _, r := range rars {
+		if r.number < 0 {
+			allNumbered = false
+		}
+		if r.nameNum < 0 || seenNameNum[r.nameNum] {
+			allNameNumbered = false
+		} else {
+			seenNameNum[r.nameNum] = true
+		}
+	}
+	sort.SliceStable(rars, func(i, j int) bool {
+		a, c := rars[i], rars[j]
+		if allNumbered {
+			return a.number < c.number
+		}
+		if a.first != c.first {
+			return a.first
+		}
+		if a.last != c.last {
+			return !a.last
+		}
+		if allNameNumbered && a.nameNum != c.nameNum {
+			return a.nameNum < c.nameNum
+		}
+		if a.pf.file.SubjectIndex != c.pf.file.SubjectIndex {
+			return a.pf.file.SubjectIndex < c.pf.file.SubjectIndex
+		}
+		return a.pf.idx < c.pf.idx
+	})
+	for i, r := range rars {
+		vol := i
+		if allNumbered {
+			vol = r.number
+		}
+		b.rel.setFileInfo(func() {
+			r.pf.file.Info = nzb.FileInfo{Kind: nzb.KindRAR, Ext: "rar", Volume: vol, SetName: "\x00regrouped-rar", NewStyle: true}
+		})
+	}
+	return true, nil
+}
+
+// trailingRARNumber parses a trailing separator-delimited number before ".rar",
+// e.g. "Movie.001.rar" -> 1 or "file_12.rar" -> 12, returning -1 if none exists.
+func trailingRARNumber(name string) int {
+	base := strings.ToLower(path.Base(strings.ReplaceAll(name, `\`, "/")))
+	if !strings.HasSuffix(base, ".rar") {
+		return -1
+	}
+	stem := strings.TrimSuffix(base, ".rar")
+	end := len(stem)
+	i := end
+	for i > 0 && stem[i-1] >= '0' && stem[i-1] <= '9' {
+		i--
+	}
+	if i == end || i == 0 {
+		return -1
+	}
+	switch stem[i-1] {
+	case '.', '_', '-', ' ':
+	default:
+		return -1
+	}
+	n, err := strconv.Atoi(stem[i:end])
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// planRAR maps the main video (or non-video member) inside a RAR set.
 func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error) {
+	if _, nv := b.nonVideoArchiveHint(); nv {
+		if len(vols) == 1 {
+			if err := b.heads(ctx, vols[:1]); err != nil {
+				return nil, err
+			}
+			v0, err := archive.ReadRARVolume(b.reader(ctx, vols[0]), vols[0].Size(), b.rarOptionsFor(ctx, vols[0], 0))
+			if err != nil {
+				return nil, fmt.Errorf("stream: rar %s: %w", vols[0].Name(), err)
+			}
+			return b.rarFromVolumes(ctx, vols, []*archive.RARVolume{v0})
+		}
+		return b.rarFullScan(ctx, vols)
+	}
 	if err := b.checkCachedRAR(ctx, candidate{kind: nzb.KindRAR, files: vols}); err != nil {
 		return nil, err
 	}
 	n := len(vols)
+	if _, ok := b.rel.doc.EpisodeHint(); ok && n > 1 {
+		// A season in one archive: the wanted episode is not the member that
+		// spans the set from volume 1, so the uniform-layout shortcut below
+		// does not apply. Read every volume's headers, unless the set is
+		// plainly one other episode.
+		if other, err := b.holdsOnlyOtherEpisode(ctx, vols); err != nil {
+			return nil, err
+		} else if other {
+			return nil, fmt.Errorf("%w: rar %s holds a single other episode", ErrNoPlayableFile, vols[0].Name())
+		}
+		return b.rarFullScan(ctx, vols)
+	}
 	var v0 *archive.RARVolume
 	if n == 1 || vols[0].SizeKnown() {
 		if err := b.heads(ctx, vols[:1]); err != nil {
 			return nil, err
 		}
 		var err error
-		v0, err = archive.ReadRARVolume(b.reader(ctx, vols[0]), vols[0].Size(), b.rarOptions(ctx, 0))
+		v0, err = archive.ReadRARVolume(b.reader(ctx, vols[0]), vols[0].Size(), b.rarOptionsFor(ctx, vols[0], 0))
 		if err != nil {
 			return nil, fmt.Errorf("stream: rar %s: %w", vols[0].Name(), err)
 		}
@@ -133,7 +675,7 @@ func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error
 	}
 	if v0 == nil {
 		var err error
-		v0, err = archive.ReadRARVolume(b.reader(ctx, vols[0]), vols[0].Size(), b.rarOptions(ctx, 0))
+		v0, err = archive.ReadRARVolume(b.reader(ctx, vols[0]), vols[0].Size(), b.rarOptionsFor(ctx, vols[0], 0))
 		if err != nil {
 			return nil, fmt.Errorf("stream: rar %s: %w", vols[0].Name(), err)
 		}
@@ -144,18 +686,23 @@ func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error
 	if n == 1 {
 		return b.rarFromVolumes(ctx, vols, []*archive.RARVolume{v0})
 	}
+	main := pickRARFile(v0.Files, v0.Format)
+	v0Size := vols[0].Size()
+	if main != nil {
+		v0Size = rarVolSize(vols[0], main.DataOffset, main.PackedSize)
+	}
 	// Estimated decoded size of the whole set (middle volumes as volume 2).
-	setBytes := vols[0].Size() + vols[n-1].Size()
+	setBytes := v0Size + vols[n-1].Size()
 	if n > 2 {
 		setBytes += int64(n-2) * vols[1].Size()
 	}
-	main := pickRARFile(v0.Files, v0.Format)
-	if main == nil || main.Encrypted || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
+	_, hasMovieHint := b.rel.doc.MovieHint()
+	if main == nil || main.Encrypted || (hasMovieHint && rarVideoFileCount(v0.Files) > 1) || b.startsWithRAR(ctx, vols[0], main) || !main.SplitAfter || main.SplitBefore || main.UnpackedSize <= 0 || main.UnpackedSize*2 < setBytes {
 		for _, k := range []int{1, n - 1} {
 			if k <= 0 || k >= n {
 				continue
 			}
-			v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptions(ctx, 0))
+			v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], 0))
 			if err != nil {
 				return nil, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
 			}
@@ -169,12 +716,19 @@ func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error
 	}
 
 	read := func(k int) (*archive.RARFile, error) {
-		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptions(ctx, 1))
+		maxFiles := 1
+		if hasMovieHint && k == n-1 {
+			maxFiles = 0
+		}
+		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], maxFiles))
 		if err != nil {
 			return nil, fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
 		}
 		if err := b.checkRARVolume(v); err != nil {
 			return nil, err
+		}
+		if hasMovieHint && rarVideoFileCount(v.Files) > 1 {
+			return nil, nil
 		}
 		if len(v.Files) == 0 || v.Files[0].Name != main.Name || !v.Files[0].SplitBefore {
 			return nil, nil
@@ -197,9 +751,9 @@ func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error
 
 	info := make([]volInfo, n)
 	verified := make([]bool, n)
-	info[0] = volInfo{size: vols[0].Size(), dataOff: main.DataOffset, dataSize: main.PackedSize}
-	info[1] = volInfo{size: vols[1].Size(), dataOff: f1.DataOffset, dataSize: f1.PackedSize}
-	info[n-1] = volInfo{size: vols[n-1].Size(), dataOff: fl.DataOffset, dataSize: fl.PackedSize}
+	info[0] = volInfo{size: rarVolSize(vols[0], main.DataOffset, main.PackedSize), dataOff: main.DataOffset, dataSize: main.PackedSize}
+	info[1] = volInfo{size: rarVolSize(vols[1], f1.DataOffset, f1.PackedSize), dataOff: f1.DataOffset, dataSize: f1.PackedSize}
+	info[n-1] = volInfo{size: rarVolSize(vols[n-1], fl.DataOffset, fl.PackedSize), dataOff: fl.DataOffset, dataSize: fl.PackedSize}
 	verified[0], verified[1], verified[n-1] = true, true, true
 	rar5 := v0.Format == archive.FormatRAR5
 	for k := 2; k < n-1; k++ {
@@ -223,6 +777,55 @@ func (b *builder) planRAR(ctx context.Context, vols []*postedFile) (*plan, error
 	return p, nil
 }
 
+// holdsOnlyOtherEpisode is a two-fetch pre-filter for a hinted set: when its
+// first volume opens with a stored video that is not the wanted episode and
+// continues to the last volume, whose only content is that member's tail, the
+// whole set is that one member and its other volumes need not be read. Any
+// doubt (a read error, another member anywhere) answers false.
+func (b *builder) holdsOnlyOtherEpisode(ctx context.Context, vols []*postedFile) (bool, error) {
+	h, ok := b.rel.doc.EpisodeHint()
+	if !ok || len(vols) < 2 {
+		return false, nil
+	}
+	ends := []*postedFile{vols[0], vols[len(vols)-1]}
+	if err := b.heads(ctx, ends); err != nil {
+		return false, err
+	}
+	var parsed [2]*archive.RARVolume
+	for i, pf := range ends {
+		v, err := archive.ReadRARVolume(b.reader(ctx, pf), pf.Size(), b.rarOptionsFor(ctx, pf, 0))
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			return false, nil
+		}
+		parsed[i] = v
+	}
+	var first *archive.RARFile
+	for i := range parsed[0].Files {
+		if f := &parsed[0].Files[i]; !f.Dir {
+			first = f
+			break
+		}
+	}
+	if first == nil || !first.SplitAfter || !first.Stored || first.Encrypted ||
+		!nzb.IsVideoExt(path.Ext(first.Name)) || memberMatchesHint(h, first.Name) {
+		return false, nil
+	}
+	tail := 0
+	for _, f := range parsed[1].Files {
+		if f.Dir {
+			continue
+		}
+		if !f.SplitBefore || f.Name != first.Name {
+			return false, nil
+		}
+		tail++
+	}
+	return tail > 0, nil
+}
+
 // rarFullScan reads the headers of every volume and composes members.
 func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, error) {
 	if err := b.heads(ctx, vols); err != nil {
@@ -230,7 +833,7 @@ func (b *builder) rarFullScan(ctx context.Context, vols []*postedFile) (*plan, e
 	}
 	parsed := make([]*archive.RARVolume, len(vols))
 	err := b.parallel(ctx, len(vols), func(ctx context.Context, k int) error {
-		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptions(ctx, 0))
+		v, err := archive.ReadRARVolume(b.reader(ctx, vols[k]), vols[k].Size(), b.rarOptionsFor(ctx, vols[k], 0))
 		if err != nil {
 			return fmt.Errorf("stream: rar volume %d (%s): %w", k+1, vols[k].Name(), err)
 		}
@@ -251,37 +854,109 @@ func (b *builder) rarFromVolumes(ctx context.Context, vols []*postedFile, parsed
 	if err != nil {
 		return nil, fmt.Errorf("stream: rar %s: %w", vols[0].Name(), err)
 	}
-	m := chooseMember(members)
-	if m == nil {
-		return nil, fmt.Errorf("%w: rar %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
-	}
-	if m.Encrypted && b.rel.doc.Password() == "" {
-		return nil, archive.ErrPasswordRequired
-	}
-	if err := m.Streamable(); err != nil {
-		return nil, fmt.Errorf("stream: rar %s: %s: %w", vols[0].Name(), m.Name, err)
-	}
-	info := make([]volInfo, len(vols))
-	verified := make([]bool, len(vols))
-	for k := range vols {
-		info[k] = volInfo{size: vols[k].Size()}
-		verified[k] = true
-	}
-	if m.Encryption != nil {
-		return b.encryptedPlan(ctx, kindRAR, m, vols, info)
-	}
-	for _, x := range m.Extents {
-		if x.Volume < 0 || x.Volume >= len(vols) {
-			return nil, fmt.Errorf("stream: rar extent in volume %d of %d: %w", x.Volume, len(vols), ErrCorrupt)
+	nvHint, nv := b.nonVideoArchiveHint()
+	var m *archive.Member
+	if nv {
+		var merr error
+		m, merr = chooseNonVideoMember(members, nvHint)
+		if merr != nil {
+			return nil, merr
 		}
-		if info[x.Volume].dataSize != 0 {
-			return nil, fmt.Errorf("stream: rar member %s has two extents in volume %d: %w", m.Name, x.Volume, ErrUnsupported)
+	} else {
+		m = b.chooseMember(members)
+		if p, err := b.tryNested(ctx, vols, members, m, false); err != nil {
+			return nil, err
+		} else if p != nil {
+			return p, nil
 		}
-		info[x.Volume].dataOff, info[x.Volume].dataSize = x.Offset, x.Size
+		if m == nil {
+			return nil, fmt.Errorf("%w: rar %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
+		}
 	}
-	p := newPlan(b.rel, kindRAR, path.Base(m.Name), m.Size, vols, info, verified)
-	p.member = m.Name
-	return p, p.init()
+	plan := func(m *archive.Member) (*plan, error) {
+		if m.Encrypted && b.rel.doc.Password() == "" {
+			return nil, archive.ErrPasswordRequired
+		}
+		if err := m.Streamable(); err != nil {
+			if nv && canHandOffRawArchive(m, err) {
+				return b.planRawArchiveVolumes(ctx, vols, "rar", m.Name, false)
+			}
+			return nil, fmt.Errorf("stream: rar %s: %s: %w", vols[0].Name(), m.Name, err)
+		}
+		info := make([]volInfo, len(vols))
+		verified := make([]bool, len(vols))
+		for k := range vols {
+			info[k] = volInfo{size: vols[k].Size()}
+			verified[k] = true
+		}
+		if m.Encryption != nil {
+			for _, x := range m.Extents {
+				if x.Volume >= 0 && x.Volume < len(vols) {
+					info[x.Volume].size = rarVolSize(vols[x.Volume], x.Offset, x.Size)
+				}
+			}
+			p, err := b.encryptedPlan(ctx, kindRAR, m, vols, info)
+			if err == nil && nv {
+				p.rawNonVideo = true
+				p.resolvedMember = true
+			}
+			return p, err
+		}
+		for _, x := range m.Extents {
+			if x.Volume < 0 || x.Volume >= len(vols) {
+				return nil, fmt.Errorf("stream: rar extent in volume %d of %d: %w", x.Volume, len(vols), ErrCorrupt)
+			}
+			if info[x.Volume].dataSize != 0 {
+				return nil, fmt.Errorf("stream: rar member %s has two extents in volume %d: %w", m.Name, x.Volume, ErrUnsupported)
+			}
+			info[x.Volume].dataOff, info[x.Volume].dataSize = x.Offset, x.Size
+			info[x.Volume].size = rarVolSize(vols[x.Volume], x.Offset, x.Size)
+		}
+		p := newPlan(b.rel, kindRAR, path.Base(m.Name), m.Size, vols, info, verified)
+		p.member = m.Name
+		p.rawNonVideo = nv
+		p.resolvedMember = nv
+		return p, p.init()
+	}
+	p, err := plan(m)
+	if err == nil && !nv {
+		b.keepSiblings(p, members, m, plan)
+	}
+	if err == nil && !nv && isISOName(p.name) {
+		b.stashDiscs(members, m, plan)
+	}
+	return p, err
+}
+
+func (b *builder) keepSiblings(p *plan, members []archive.Member, m *archive.Member, plan func(*archive.Member) (*plan, error)) {
+	if b.e.opts.OnLayout != nil && !isISOName(p.name) {
+		for i := range members {
+			other := &members[i]
+			info := nzb.Classify(other.Name)
+			if other.Name != m.Name && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && other.Stored && !other.Encrypted {
+				if q, e := plan(other); e == nil {
+					p.siblings = append(p.siblings, q)
+				}
+			}
+		}
+	}
+}
+
+// stashDiscs plans the archive's other disc images, the further discs of a
+// multi-disc release, for expandISO to join.
+func (b *builder) stashDiscs(members []archive.Member, chosen *archive.Member, plan func(*archive.Member) (*plan, error)) {
+	for i := range members {
+		m := &members[i]
+		if len(b.memberISOs) >= maxDiscSiblings {
+			return
+		}
+		if m.Dir || m.Name == chosen.Name || nzb.Classify(m.Name).Kind != nzb.KindISO || m.Size <= 0 {
+			continue
+		}
+		if p, err := plan(m); err == nil {
+			b.memberISOs = append(b.memberISOs, p)
+		}
+	}
 }
 
 // plan7z maps the main video inside a copy-method 7z set.
@@ -355,19 +1030,262 @@ func (b *builder) plan7z(ctx context.Context, vols []*postedFile) (*plan, error)
 	if err != nil {
 		return nil, fmt.Errorf("stream: 7z %s: %w", vols[0].Name(), err)
 	}
-	m := chooseMember(members)
-	if m == nil {
-		return nil, fmt.Errorf("%w: 7z %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
+	nvHint, nv := b.nonVideoArchiveHint()
+	var m *archive.Member
+	if nv {
+		var merr error
+		m, merr = chooseNonVideoMember(members, nvHint)
+		if merr != nil {
+			return nil, merr
+		}
+	} else {
+		m = b.chooseMember(members)
+		if p, err := b.tryNested(ctx, vols, members, m, true); err != nil {
+			return nil, err
+		} else if p != nil {
+			return p, nil
+		}
+		if m == nil {
+			return nil, fmt.Errorf("%w: 7z %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
+		}
 	}
-	if err := m.Streamable(); err != nil {
-		return nil, fmt.Errorf("stream: 7z %s: %s: %w", vols[0].Name(), m.Name, err)
+	plan := func(m *archive.Member) (*plan, error) {
+		if err := m.Streamable(); err != nil {
+			if nv && canHandOffRawArchive(m, err) {
+				return b.planRawArchiveVolumes(ctx, vols, "7z", m.Name, false)
+			}
+			return nil, fmt.Errorf("stream: 7z %s: %s: %w", vols[0].Name(), m.Name, err)
+		}
+		if m.Encryption != nil {
+			p, err := b.encryptedPlan(ctx, kind7z, m, vols, info)
+			if err == nil && nv {
+				p.rawNonVideo = true
+				p.resolvedMember = true
+			}
+			return p, err
+		}
+		p := newPlan(b.rel, kind7z, path.Base(m.Name), m.Size, vols, info, verified)
+		p.concatExt = m.Extents
+		p.rawNonVideo = nv
+		p.resolvedMember = nv
+		return p, p.init()
 	}
-	if m.Encryption != nil {
-		return b.encryptedPlan(ctx, kind7z, m, vols, info)
+	p, err := plan(m)
+	if err == nil && !nv {
+		b.keepSiblings(p, members, m, plan)
 	}
-	p := newPlan(b.rel, kind7z, path.Base(m.Name), m.Size, vols, info, verified)
-	p.concatExt = m.Extents
-	return p, p.init()
+	if err == nil && !nv && isISOName(p.name) {
+		b.stashDiscs(members, m, plan)
+	}
+	return p, err
+}
+
+// planZIP maps the main video inside a store-mode ZIP or ZIP64 set (.zip,
+// .zip.001, or .z01+.zip).
+func (b *builder) planZIP(ctx context.Context, vols []*postedFile) (*plan, error) {
+	if err := b.heads(ctx, vols); err != nil {
+		return nil, err
+	}
+	last := vols[len(vols)-1]
+	if !last.SizeKnown() {
+		slot := last.numSlots() - 1
+		ls, err := b.e.segment(ctx, b.rel, last, slot, b.prio, b.fo)
+		if err != nil {
+			return nil, err
+		}
+		last.learn(slot, ls.begin, ls.end(), ls.end(), 0)
+	}
+	head, err := b.sniff(ctx, vols[0])
+	if err != nil {
+		return nil, err
+	}
+	if archive.Detect(head) != archive.FormatZIP {
+		return nil, fmt.Errorf("stream: %s is not a zip archive: %w", vols[0].Name(), ErrCorrupt)
+	}
+	n := len(vols)
+	info := make([]volInfo, n)
+	verified := make([]bool, n)
+	av := make([]archive.Volume, n)
+	for k, pf := range vols {
+		s := pf.Size()
+		info[k] = volInfo{size: s}
+		verified[k] = true
+		av[k] = archive.Volume{R: b.reader(ctx, pf), Size: s}
+	}
+	members, err := archive.ListZIP(av)
+	if err != nil {
+		return nil, fmt.Errorf("stream: zip %s: %w", vols[0].Name(), err)
+	}
+	nvHint, nv := b.nonVideoArchiveHint()
+	var m *archive.Member
+	if nv {
+		var merr error
+		m, merr = chooseNonVideoMember(members, nvHint)
+		if merr != nil {
+			return nil, merr
+		}
+	} else {
+		m = b.chooseMember(members)
+		if p, err := b.tryNested(ctx, vols, members, m, true); err != nil {
+			return nil, err
+		} else if p != nil {
+			return p, nil
+		}
+		if m == nil {
+			return nil, fmt.Errorf("%w: zip %s holds no video (%d files)", ErrNoPlayableFile, vols[0].Name(), len(members))
+		}
+	}
+	makePlan := func(m *archive.Member) (*plan, error) {
+		if err := m.Streamable(); err != nil {
+			if nv && canHandOffRawArchive(m, err) {
+				return b.planRawArchiveVolumes(ctx, vols, "zip", m.Name, false)
+			}
+			return nil, fmt.Errorf("stream: zip %s: %s: %w", vols[0].Name(), m.Name, err)
+		}
+		p := newPlan(b.rel, kindZIP, path.Base(m.Name), m.Size, vols, info, verified)
+		p.concatExt = m.Extents
+		p.rawNonVideo = nv
+		p.resolvedMember = nv
+		return p, p.init()
+	}
+	p, err := makePlan(m)
+	if err == nil && !nv {
+		b.keepSiblings(p, members, m, makePlan)
+	}
+	return p, err
+}
+
+// chooseMember is chooseMember restricted to the episode the NZB asks for
+// (nzb.MetaEpisode), when it names one. A member that is not that episode is
+// never played in its place.
+func (b *builder) chooseMember(members []archive.Member) *archive.Member {
+	if movie, ok := b.rel.doc.MovieHint(); ok {
+		var features []archive.Member
+		var maxSize int64
+		for _, m := range members {
+			info := nzb.Classify(m.Name)
+			if !m.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
+				features = append(features, m)
+				if m.Size > maxSize {
+					maxSize = m.Size
+				}
+			}
+		}
+		if len(features) <= 1 {
+			return chooseMember(members)
+		}
+		// Only apply strict movie-pack title filtering when there are at least
+		// two full-length features (>= 35% of the largest video) and at least
+		// one carries a real movie filename (not disc streams or obfuscated
+		// names). A single movie accompanied by short unlabelled clips, or a
+		// multi-m2ts/VOB disc archive, is still a single-film release.
+		fullCount := 0
+		hasTitledFeature := false
+		for _, m := range features {
+			if maxSize <= 0 || m.Size*100 >= 35*maxSize {
+				fullCount++
+				if !isUnnamedMovieStream(m.Name) {
+					hasTitledFeature = true
+				}
+			}
+		}
+		if fullCount <= 1 || !hasTitledFeature {
+			return chooseMember(members)
+		}
+		matching := features
+		if len(movie.Titles) > 0 {
+			matching = nil
+			for _, m := range features {
+				if releaseparse.MovieFileMatches(m.Name, movie.Titles, movie.Year) {
+					matching = append(matching, m)
+				}
+			}
+		}
+		if len(matching) > 1 && len(movie.WantedLanguages) > 0 {
+			mc := make([]releaseparse.MovieCandidate, len(matching))
+			for i, m := range matching {
+				mc[i] = releaseparse.MovieCandidate{Path: m.Name, Size: m.Size}
+			}
+			order := releaseparse.OrderMovieCandidates(mc, movie.Titles, movie.OriginalLanguage, movie.WantedLanguages)
+			chosen := matching[order[0]]
+			return &chosen
+		}
+		return chooseMember(matching)
+	}
+	h, ok := b.rel.doc.EpisodeHint()
+	if !ok {
+		return chooseMember(members)
+	}
+	sizeGate := archiveEpisodeSizeGate(members, h)
+	var matching []archive.Member
+	for _, m := range members {
+		if memberMatchesHint(h, m.Name) && sizeGate.Accept(m.Name, m.Size) {
+			matching = append(matching, m)
+		}
+	}
+	return chooseMember(matching)
+}
+
+func archiveEpisodeSizeGate(members []archive.Member, h nzb.EpisodeHint) releaseparse.PackEpisodeSizeGate {
+	if h.Season <= 0 || h.Episode <= 0 {
+		return releaseparse.PackEpisodeSizeGate{}
+	}
+	sized := make([]releaseparse.PackSizedFile, 0, len(members))
+	for _, m := range members {
+		info := nzb.Classify(m.Name)
+		if !m.Dir && info.Kind == nzb.KindVideo && !info.Sample && !info.Extra {
+			sized = append(sized, releaseparse.PackSizedFile{Path: m.Name, Size: m.Size})
+		}
+	}
+	return releaseparse.NewPackEpisodeSizeGate(sized, h.Season, 0)
+}
+
+// isUnnamedMovieStream reports whether a video member path is an unnamed disc
+// stream (BDMV/STREAM/00001.m2ts, VIDEO_TS/VTS_01_1.VOB, numeric stem) or an
+// obfuscated filename rather than a named movie file in a multi-movie pack.
+func isUnnamedMovieStream(name string) bool {
+	norm := strings.ReplaceAll(strings.TrimSpace(name), `\`, "/")
+	lower := strings.ToLower(norm)
+	if strings.Contains(lower, "/bdmv/") || strings.HasPrefix(lower, "bdmv/") ||
+		strings.Contains(lower, "/video_ts/") || strings.HasPrefix(lower, "video_ts/") {
+		return true
+	}
+	base := path.Base(norm)
+	if nzb.IsObfuscated(base) {
+		return true
+	}
+	stem := strings.TrimSuffix(strings.ToLower(base), strings.ToLower(path.Ext(base)))
+	if stem == "" {
+		return true
+	}
+	allDigits := true
+	for i := 0; i < len(stem); i++ {
+		if stem[i] < '0' || stem[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	return strings.HasPrefix(stem, "vts_")
+}
+
+// memberMatchesHint reports whether an archive member's name is the episode h.
+func memberMatchesHint(h nzb.EpisodeHint, name string) bool {
+	info := releaseparse.Parse(path.Base(strings.ReplaceAll(name, `\`, "/")))
+	if releaseparse.EpisodeMatches(info, h.Season, h.Episode) ||
+		(h.Absolute > 0 && releaseparse.EpisodeMatchesAbsolute(info, h.Absolute)) ||
+		(len(info.Episodes) == 0 && releaseparse.ClassicPackEpisodeMatches(name, h.Season, h.Episode)) {
+		return true
+	}
+	for _, a := range h.Aliases {
+		if releaseparse.EpisodeMatches(info, a[0], a[1]) ||
+			(len(info.Episodes) == 0 && releaseparse.ClassicPackEpisodeMatches(name, a[0], a[1])) {
+			return true
+		}
+	}
+	return false
 }
 
 // pickRARFile chooses the likely video among the file headers of a volume.
@@ -406,7 +1324,30 @@ func (b *builder) checkRARVolume(v *archive.RARVolume) error {
 	if v == nil {
 		return nil
 	}
-	main := pickRARFile(v.Files, v.Format)
+	if _, nv := b.nonVideoArchiveHint(); nv {
+		// Non-video releases may extract compressed or solid RAR members via
+		// kindstream.openContainerOverVolumes; member selection and encryption
+		// checks happen once all volumes are composed in rarFromVolumes.
+		return nil
+	}
+	files := v.Files
+	if movie, ok := b.rel.doc.MovieHint(); ok && rarVideoFileCount(v.Files) > 1 {
+		// A multi-movie RAR chooses its member after scanning all volumes; do
+		// not reject the set early on a sibling version.
+		_ = movie
+		return nil
+	}
+	if h, ok := b.rel.doc.EpisodeHint(); ok {
+		// A season archive: only the wanted episode's member matters, so
+		// another episode's compression or encryption must not reject it.
+		files = nil
+		for _, f := range v.Files {
+			if memberMatchesHint(h, f.Name) {
+				files = append(files, f)
+			}
+		}
+	}
+	main := pickRARFile(files, v.Format)
 	if main == nil {
 		return nil
 	}
@@ -426,7 +1367,7 @@ func (b *builder) readCachedRARVolume(ctx context.Context, pf *postedFile, head 
 	r := bytes.NewReader(head)
 	var last *archive.RARVolume
 	for maxFiles := 1; maxFiles <= 8; maxFiles++ {
-		v, err := archive.ReadRARVolume(r, volSize, b.rarOptions(ctx, maxFiles))
+		v, err := archive.ReadRARVolume(r, volSize, b.rarOptionsFor(ctx, pf, maxFiles))
 		if err != nil {
 			if last != nil {
 				return last, nil
@@ -474,7 +1415,7 @@ func (b *builder) checkCachedRAR(ctx context.Context, c candidate) error {
 // is not a sample or extra; failing that (obfuscated inner names), the
 // largest file without a known non-video type if it dominates the archive.
 func chooseMember(members []archive.Member) *archive.Member {
-	var best, anon *archive.Member
+	var best, disc, anon *archive.Member
 	var total int64
 	for i := range members {
 		m := &members[i]
@@ -488,6 +1429,10 @@ func chooseMember(members []archive.Member) *archive.Member {
 			if best == nil || m.Size > best.Size {
 				best = m
 			}
+		case info.Kind == nzb.KindISO:
+			if disc == nil || m.Size > disc.Size {
+				disc = m
+			}
 		case info.Kind == nzb.KindUnknown:
 			if anon == nil || m.Size > anon.Size {
 				anon = m
@@ -496,6 +1441,9 @@ func chooseMember(members []archive.Member) *archive.Member {
 	}
 	if best != nil {
 		return best
+	}
+	if disc != nil {
+		return disc // no video, but a disc image: its main feature plays
 	}
 	if anon != nil && (anon.Size*2 >= total || (anon.Size < 0 && total == 0)) {
 		return anon
@@ -569,6 +1517,15 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 		return nil
 	}
 	idx := b.rel.par2IndexFile()
+	if idx == nil {
+		// unknownFiles() keeps the largest MaxProbes files; when an obfuscated
+		// post has more than MaxProbes volumes, a tiny obfuscated PAR2 index
+		// falls outside that slice. Pull the smallest PAR2-readable unknown
+		// file into the initial wave so PAR2 can still rename the whole post.
+		if small := b.smallestPar2Candidate(unknown); small != nil {
+			unknown = append(unknown, small)
+		}
+	}
 	if idx == nil && len(unknown) <= 4 {
 		return b.probeAll(ctx, unknown, nil)
 	}
@@ -601,20 +1558,21 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 		if set == nil {
 			set = b.rel.par2Ready()
 		}
-		if cands := b.candidates(b.rel.files); len(cands) > 0 {
+		cands := b.candidates(b.rel.files)
+		if len(cands) > 0 {
 			if err := b.checkCachedRAR(ctx, cands[0]); err != nil {
 				return err
 			}
 		}
 		info := wave[0].file.Info
-		if info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !b.shouldProbe(b.candidates(b.rel.files)) {
+		if info.Kind == nzb.KindVideo && !info.Sample && !info.Extra && !b.shouldProbe(cands) {
 			if named[wave[0]] {
 				b.e.par2Saved.Add(int64(len(unknown) - len(wave)))
 			}
 			return nil
 		}
 		if len(wave) >= 2 && wave[0].file.Info.Kind == nzb.KindUnknown && wave[1].file.Info.Kind == nzb.KindUnknown &&
-			!unreadable[wave[0]] && !unreadable[wave[1]] {
+			!unreadable[wave[0]] && !unreadable[wave[1]] && len(cands) == 0 {
 			if !wave[0].SizeKnown() && !wave[1].SizeKnown() {
 				return incompleteError("leading files %s and %s are missing", wave[0].Name(), wave[1].Name())
 			}
@@ -624,13 +1582,36 @@ func (b *builder) identifyObfuscated(ctx context.Context) error {
 	return b.probeAll(ctx, unknown, set)
 }
 
+// smallestPar2Candidate returns the smallest PAR2-readable unknown file not
+// already in exclude, so >MaxProbes obfuscated posts still find their PAR2
+// index even when it is tiny compared to media volumes.
+func (b *builder) smallestPar2Candidate(exclude []*postedFile) *postedFile {
+	skip := make(map[*postedFile]bool, len(exclude))
+	for _, pf := range exclude {
+		skip[pf] = true
+	}
+	b.rel.infoMu.RLock()
+	defer b.rel.infoMu.RUnlock()
+	var best *postedFile
+	for _, pf := range b.rel.files {
+		if pf.file.Info.Kind != nzb.KindUnknown || skip[pf] || !par2Readable(pf) {
+			continue
+		}
+		if best == nil || pf.file.Bytes() < best.file.Bytes() {
+			best = pf
+		}
+	}
+	return best
+}
+
 // probeAll probes the unknown files, then once more with the rest of the
-// unidentified files (up to maxProbeRounds*MaxProbes in total) when, with
-// PAR2 loaded, the leading archive set is short of volumes no probed file
-// turned out to be. Re-probing the first files reads their heads from the caches and
-// keeps fallback volume numbering consistent across the whole list. A
-// leading set still short of volumes that unprobed or unreadable files may
-// hold is reported as errUnidentifiedVolumes, never as missing articles.
+// unidentified files (up to maxProbeRounds*MaxProbes in total) when the
+// leading archive set is still short of volumes (by PAR2, RAR volume gaps, or
+// a trailing SplitAfter marker). Re-probing the first files reads their heads
+// from the caches and keeps fallback volume numbering consistent across the
+// whole list. A leading set still short of volumes that unprobed or unreadable
+// files may hold is reported as errUnidentifiedVolumes, never as missing
+// articles.
 func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2.Set) error {
 	_, unreadable, err := b.probeObfuscated(ctx, unknown, set)
 	if err != nil {
@@ -648,7 +1629,8 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 	for _, pf := range unknown {
 		probed[pf] = true
 	}
-	if _, short := b.leadingSetShort(set); short && set != nil {
+	lead, short := b.leadingSetShort(set)
+	if short || b.rarSetIncomplete(ctx, lead) {
 		if more := b.unknownFilesExcept(probed, maxProbeRounds*b.e.opts.MaxProbes-len(unknown)); len(more) > 0 {
 			unknown = append(append([]*postedFile(nil), unknown...), more...)
 			for _, pf := range more {
@@ -657,10 +1639,13 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 			if _, unreadable, err = b.probeObfuscated(ctx, unknown, set); err != nil {
 				return err
 			}
+			if set == nil {
+				set = b.rel.par2Ready()
+			}
 		}
 	}
-	lead, short := b.leadingSetShort(set)
-	if !short {
+	lead, short = b.leadingSetShort(set)
+	if !short && !b.rarSetIncomplete(ctx, lead) {
 		return nil
 	}
 	unprobed := len(b.unknownFilesExcept(probed, len(b.rel.files)))
@@ -677,6 +1662,34 @@ func (b *builder) probeAll(ctx context.Context, unknown []*postedFile, set *par2
 	}
 	return fmt.Errorf("%w: %s set %q is short of volumes; %d files beyond the probe budget, %d unreadable",
 		errUnidentifiedVolumes, lead.kind, lead.set.Name, unprobed, stillUnknown)
+}
+
+// rarSetIncomplete reports whether an obfuscated RAR set still lacks either
+// its opening volume or continuation volumes after the last probed volume.
+func (b *builder) rarSetIncomplete(ctx context.Context, lead candidate) bool {
+	if lead.kind != nzb.KindRAR || lead.set == nil || len(lead.files) == 0 || lead.set.Name != "\x00obfuscated-rar" {
+		return false
+	}
+	first := lead.files[0]
+	if seg, ok := b.e.hot.get(segKey{b.rel.digest, first.segBase}); ok && seg != nil && seg.begin == 0 {
+		if v, err := b.readCachedRARVolume(ctx, first, seg.data); err == nil && !v.First {
+			return true
+		}
+	}
+	last := lead.files[len(lead.files)-1]
+	if seg, ok := b.e.hot.get(segKey{b.rel.digest, last.segBase}); ok && seg != nil && seg.begin == 0 {
+		if v, err := b.readCachedRARVolume(ctx, last, seg.data); err == nil {
+			if v.EndFound && v.MoreVolumes {
+				return true
+			}
+			for _, f := range v.Files {
+				if f.SplitAfter {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // leadingSetShort reports whether the set planning would try first has
@@ -754,6 +1767,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 	named := map[*postedFile]bool{}
 	type rarVol struct {
 		pf     *postedFile
+		format archive.Format
 		number int // -1 unknown
 	}
 	var rars []rarVol
@@ -783,7 +1797,7 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 			continue
 		}
 		head := pr.seg.data
-		switch archive.Detect(head) {
+		switch f := archive.Detect(head); f {
 		case archive.FormatRAR4, archive.FormatRAR5:
 			num := -1
 			if v, err := b.readCachedRARVolume(ctx, pf, head); err == nil {
@@ -793,21 +1807,80 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 					num = 0
 				}
 			}
-			rars = append(rars, rarVol{pf, num})
+			rars = append(rars, rarVol{pf: pf, format: f, number: num})
 		case archive.Format7z:
 			b.rel.setFileInfo(func() {
 				pf.file.Info = nzb.FileInfo{Kind: nzb.KindSevenZip, Ext: "7z", Volume: 0, SetName: fmt.Sprintf("\x00obfuscated-7z-%d", pf.idx)}
 			})
+		case archive.FormatZIP:
+			b.rel.setFileInfo(func() {
+				pf.file.Info = nzb.FileInfo{Kind: nzb.KindZIP, Ext: "zip", Volume: 0, SetName: fmt.Sprintf("\x00obfuscated-zip-%d", pf.idx)}
+			})
 		default:
-			if looksLikeVideo(head) {
+			if ext := sniffVideoExt(head); ext != "" {
 				b.rel.setFileInfo(func() {
-					pf.file.Info = nzb.FileInfo{Kind: nzb.KindVideo, Ext: "", Volume: -1, SetName: pf.file.Info.SetName}
+					pf.file.Info = nzb.FileInfo{Kind: nzb.KindVideo, Ext: ext, Volume: -1, SetName: pf.file.Info.SetName}
 				})
 			}
 		}
 	}
 	if len(rars) == 0 {
 		return named, unreadable, nil
+	}
+	if set == nil && len(rars) > 3 {
+		// Wait until the leading volume's cached head passes checkRARVolume before
+		// issuing any RAR4 tail probes, so compressed or encrypted sets still
+		// fast-fail without extra segment fetches.
+		canProbeTails := true
+		for _, r := range rars {
+			if seg, ok := b.e.hot.get(segKey{b.rel.digest, r.pf.segBase}); ok && seg != nil && seg.begin == 0 {
+				if v, err := b.readCachedRARVolume(ctx, r.pf, seg.data); err != nil || b.checkRARVolume(v) != nil {
+					canProbeTails = false
+					break
+				}
+			}
+		}
+		// RAR4 continuation volumes record their volume number in the trailing
+		// 0x7b end block rather than the main header. Once the full probe wave
+		// runs without PAR2 or [i/N] subject counters (identifyObfuscated's
+		// initial no-PAR2 wave has at most 3 files), probe the final segment
+		// of unnumbered RAR4 volumes to recover their exact volume numbers.
+		hasSubjectOrder := true
+		var needTail []int
+		for i, r := range rars {
+			if r.pf.file.SubjectIndex <= 0 {
+				hasSubjectOrder = false
+			}
+			if r.format == archive.FormatRAR4 && r.number < 0 {
+				if r.pf.numSlots() == 1 {
+					if seg, ok := b.e.hot.get(segKey{b.rel.digest, r.pf.segBase}); ok && seg != nil {
+						if n := archive.ReadRAR4TailVolumeNumber(seg.data); n >= 0 {
+							rars[i].number = n
+						}
+					}
+				} else if r.pf.numSlots() > 1 {
+					needTail = append(needTail, i)
+				}
+			}
+		}
+		if canProbeTails && !hasSubjectOrder && len(needTail) > 0 {
+			_ = b.parallel(ctx, len(needTail), func(ctx context.Context, k int) error {
+				idx := needTail[k]
+				pf := rars[idx].pf
+				slot := pf.numSlots() - 1
+				msgID := pf.msgID(slot)
+				if msgID == "" {
+					return nil
+				}
+				data, _, err := b.e.bodyPart(ctx, pf, msgID, b.prio, b.fo)
+				if err == nil && len(data) > 0 {
+					if n := archive.ReadRAR4TailVolumeNumber(data); n >= 0 {
+						rars[idx].number = n
+					}
+				}
+				return nil
+			})
+		}
 	}
 	allNumbered := true
 	for _, r := range rars {
@@ -842,25 +1915,53 @@ func (b *builder) probeObfuscated(ctx context.Context, unknown []*postedFile, se
 
 // looksLikeVideo recognises common container signatures.
 func looksLikeVideo(b []byte) bool {
+	return sniffVideoExt(b) != ""
+}
+
+// sniffVideoExt recognises common container signatures and returns the
+// canonical lowercase container extension ("mkv", "webm", "mp4", "mov",
+// "avi", "mpg", "flv", "ogm", "wmv", "ts", "m2ts"), or "" if none match.
+func sniffVideoExt(b []byte) string {
 	switch {
 	case len(b) >= 4 && bytes.Equal(b[:4], []byte{0x1a, 0x45, 0xdf, 0xa3}): // Matroska/WebM (EBML)
-		return true
+		if sniffEBMLWebM(b[:min(len(b), 128)]) {
+			return "webm"
+		}
+		return "mkv"
 	case len(b) >= 8 && (string(b[4:8]) == "ftyp" || string(b[4:8]) == "moov" || string(b[4:8]) == "mdat" || string(b[4:8]) == "free"):
-		return true
+		if len(b) >= 12 && string(b[4:8]) == "ftyp" {
+			switch string(b[8:12]) {
+			case "qt  ":
+				return "mov"
+			case "M4V ", "M4VP", "M4VH":
+				return "m4v"
+			}
+		}
+		return "mp4"
 	case len(b) >= 12 && string(b[:4]) == "RIFF" && string(b[8:12]) == "AVI ":
-		return true
+		return "avi"
 	case len(b) >= 4 && (bytes.Equal(b[:4], []byte{0x00, 0x00, 0x01, 0xba}) || bytes.Equal(b[:4], []byte{0x00, 0x00, 0x01, 0xb3})): // MPEG program/elementary video stream
-		return true
+		return "mpg"
 	case len(b) >= 9 && string(b[:3]) == "FLV" && b[3] == 1 && b[4]&^byte(5) == 0 && binary.BigEndian.Uint32(b[5:9]) >= 9:
-		return true
+		return "flv"
 	case len(b) >= 27 && string(b[:4]) == "OggS" && b[4] == 0 && b[5]&^byte(7) == 0:
-		return true
+		return "ogm"
 	case len(b) >= 16 && bytes.Equal(b[:8], []byte{0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11}): // ASF/WMV
-		return true
+		return "wmv"
 	case len(b) > 376 && b[0] == 0x47 && b[188] == 0x47 && b[376] == 0x47: // MPEG-TS
-		return true
+		return "ts"
 	case len(b) > 392 && b[4] == 0x47 && b[196] == 0x47 && b[388] == 0x47: // M2TS (192-byte packets)
-		return true
+		return "m2ts"
+	}
+	return ""
+}
+
+// sniffEBMLWebM checks whether an EBML header carries DocType (0x4282) "webm".
+func sniffEBMLWebM(b []byte) bool {
+	for i := 4; i+7 <= len(b); i++ {
+		if b[i] == 0x42 && b[i+1] == 0x82 && b[i+2] == 0x84 && string(b[i+3:i+7]) == "webm" {
+			return true
+		}
 	}
 	return false
 }
@@ -870,6 +1971,17 @@ func vintLen(v uint64) int {
 	for v >= 0x80 {
 		v >>= 7
 		n++
+	}
+	return n
+}
+
+func rarVideoFileCount(files []archive.RARFile) int {
+	n := 0
+	for _, f := range files {
+		info := nzb.Classify(f.Name)
+		if !f.Dir && (info.Kind == nzb.KindVideo || info.Kind == nzb.KindISO) && !info.Sample && !info.Extra {
+			n++
+		}
 	}
 	return n
 }
