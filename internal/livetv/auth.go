@@ -718,7 +718,12 @@ type authEntry struct {
 	disabled bool
 	// unreadable is set for a source that is there and can't be opened. Only the
 	// sources read for a guide or an export carry it (exportSourcesKey).
-	unreadable error
+	unreadable  error
+	exists      bool
+	pluginOwned bool
+	sourceKind  string
+	hasPlaylist bool
+	logoHosts   map[string]bool
 }
 
 // The source cache holds each source's settings until a write changes them.
