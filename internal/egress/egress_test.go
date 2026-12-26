@@ -59,6 +59,17 @@ func TestRouteMatrix(t *testing.T) {
 	}
 }
 
+func TestRouteEnabledRequiresManagedProxyEnabled(t *testing.T) {
+	p := Policy{Debrid: true}
+	if p.RouteEnabled(CapDebrid) {
+		t.Fatal("disabled managed proxy reported as an active Debrid route")
+	}
+	p.Enabled = true
+	if !p.RouteEnabled(CapDebrid) {
+		t.Fatal("enabled managed proxy route not reported")
+	}
+}
+
 func TestFailClosedDoesNotDialDirect(t *testing.T) {
 	prev := Current()
 	t.Cleanup(func() { Set(prev) })

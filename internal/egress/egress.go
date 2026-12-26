@@ -204,6 +204,11 @@ func (p Policy) routes(cap Capability) bool {
 	}
 }
 
+// RouteEnabled reports whether the managed proxy policy routes cap. Disabled
+// settings may retain selected route flags, which must not be reported as
+// active proxy routes.
+func (p Policy) RouteEnabled(cap Capability) bool { return p.Enabled && p.routes(cap) }
+
 func requestHost(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return ""

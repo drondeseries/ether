@@ -2043,7 +2043,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
       incarnation: `boot-${n.id}`,
       version: state.boot.version,
       addrs: [`http://${n.id}.test:32400`],
-      caps: { transcode: true, hwAccel: "videotoolbox", egressIp: "203.0.113.7" },
+      caps: {
+        transcode: true,
+        hwAccel: "videotoolbox",
+        egressIp: "203.0.113.7",
+        egressDirectIp: "203.0.113.7",
+        egressRoutes: {},
+      },
       load: 0,
       startedAt: ago(86400),
       lastSeen: ago(3),
@@ -2065,6 +2071,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
           hwAccel: "videotoolbox",
           weight: state.config.server.clusterWeight || 1,
           egressIp: "203.0.113.7",
+          egressDirectIp: "203.0.113.7",
+          egressRoutes: { debrid: "198.51.100.20" },
         },
       }),
       node({
@@ -2077,14 +2085,22 @@ export function createFakeServer(opts: FakeOptions = {}) {
           transcode: true,
           hwAccel: "nvenc",
           weight: 2,
-          egressIp: "198.51.100.20",
+          egressIp: "203.0.113.7",
+          egressDirectIp: "203.0.113.7",
+          egressRoutes: { indexers: "198.51.100.20", stremio: "" },
         },
       }),
       node({
         id: "n-source",
         name: "source-02",
         load: 3,
-        caps: { roles: ["source"], transcode: false, weight: 2 },
+        caps: {
+          roles: ["source"],
+          transcode: false,
+          weight: 2,
+          egressDirectIp: "203.0.113.7",
+          egressRoutes: {},
+        },
       }),
       node({
         id: "n-edge",
@@ -2106,15 +2122,19 @@ export function createFakeServer(opts: FakeOptions = {}) {
   function clusterStatus(): ClusterStatus {
     const nodes = clusterNodes();
     const self = nodes[0]!;
-    // Mirrors internal/app egressWarning: live nodes reaching out from several IPs.
+    // Mirrors internal/app egressWarning: live nodes' effective Debrid address.
     const byIP = new Map<string, string[]>();
-    for (const n of nodes)
-      if (n.live && n.caps.egressIp)
-        byIP.set(n.caps.egressIp, [...(byIP.get(n.caps.egressIp) ?? []), n.name]);
+    for (const n of nodes) {
+      if (!n.live) continue;
+      const routed = n.caps.egressRoutes?.debrid;
+      const ip = routed !== undefined ? routed : n.caps.egressDirectIp;
+      if (ip)
+        byIP.set(ip, [...(byIP.get(ip) ?? []), n.name]);
+    }
     const warnings =
       byIP.size > 1
         ? [
-            `nodes reach providers from different public addresses (${[...byIP]
+            `nodes use different public addresses for debrid (${[...byIP]
               .sort()
               .map(([ip, names]) => `${ip}: ${names.sort().join(", ")}`)
               .join(

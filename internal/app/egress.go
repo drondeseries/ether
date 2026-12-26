@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -17,44 +18,41 @@ import (
 
 // Public (egress) addresses in a cluster.
 //
-// Debrid providers, and some Usenet providers, flag an account used from
-// several public addresses at once. Each clustered node therefore
-// heartbeats the public address it reaches the internet from
-// (cluster.Caps.EgressIP) and the cluster status warns the owner when live
-// nodes differ; the leader also logs the warning once per change.
-//
-// The address is the one source traffic leaves from: through the outbound
-// proxy when indexers, addons, debrid or Usenet are routed, otherwise the
-// direct public address. It is not the UPnP or plex.tv published address.
-// Nodes with no known address are ignored.
+// Each node reports its Default outbound address and the measured address
+// for each enabled managed proxy route. This keeps a service-specific proxy
+// address from appearing as the node's shared address. The status warning
+// compares effective Debrid addresses, falling back to Default when Debrid
+// does not use a managed route. Legacy nodes retain their unclassified IP.
 
 // egressInterval is how often a node re-detects its public address.
 const egressInterval = 10 * time.Minute
 
-// egressIP caches this node's public address for heartbeats, which must
-// not wait on the network.
+// egressIP caches this node's Default and per-route public addresses for
+// heartbeats, which must not wait on the network.
 type egressIP struct {
-	mu sync.Mutex
-	ip string
+	mu     sync.Mutex
+	ip     string
+	routes map[string]string
 }
 
-func (e *egressIP) get() string {
+func (e *egressIP) snapshot() (string, map[string]string) {
 	if e == nil {
-		return ""
+		return "", nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.ip
+	return e.ip, maps.Clone(e.routes)
 }
 
-func (e *egressIP) set(ip string) {
+func (e *egressIP) setSnapshot(ip string, routes map[string]string) {
 	e.mu.Lock()
 	e.ip = ip
+	e.routes = maps.Clone(routes)
 	e.mu.Unlock()
 }
 
-// detectEgress finds the public address source traffic leaves from
-// ("" when the lookup fails).
+// detectEgress finds the public address for one outbound capability ("" when
+// the lookup fails).
 func (a *App) detectEgress(ctx context.Context, wan interface {
 	Detect(context.Context) (net.IP, error)
 }) string {
@@ -69,23 +67,54 @@ func (a *App) detectEgress(ctx context.Context, wan interface {
 	return ip.String()
 }
 
-// runEgress keeps this node's heartbeated public address current
-// (clustered only).
+// runEgress refreshes this node's Default and enabled managed-route addresses
+// concurrently (clustered only).
 func (a *App) runEgress(ctx context.Context) {
 	if !a.clustered() {
 		return
 	}
-	wan := remote.NewWANDetector(egress.Client(egress.CapProbe, 10*time.Second), a.log.With("component", "cluster"))
+	log := a.log.With("component", "cluster")
 	t := time.NewTicker(egressInterval)
 	defer t.Stop()
 	for {
 		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		ip := a.detectEgress(dctx, wan)
+		policy := egress.Current()
+		type result struct {
+			route string
+			ip    string
+		}
+		probes := egressProbeRoutes(policy)
+		results := make(chan result, len(probes)+1)
+		var wg sync.WaitGroup
+		probe := func(route string, capability egress.Capability) {
+			defer wg.Done()
+			wan := remote.NewWANDetector(egress.Client(capability, 10*time.Second), log)
+			results <- result{route: route, ip: a.detectEgress(dctx, wan)}
+		}
+		wg.Add(len(probes) + 1)
+		go probe("default", egress.CapDirect)
+		for _, route := range probes {
+			go probe(route.name, route.capability)
+		}
+		go func() {
+			wg.Wait()
+			close(results)
+		}()
+		ip := ""
+		routes := make(map[string]string)
+		for result := range results {
+			if result.route == "default" {
+				ip = result.ip
+			} else {
+				// Keep configured routes visible when their probe fails.
+				routes[result.route] = result.ip
+			}
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return
 		}
-		a.egress.set(ip)
+		a.egress.setSnapshot(ip, routes)
 		select {
 		case <-ctx.Done():
 			return
@@ -94,19 +123,45 @@ func (a *App) runEgress(ctx context.Context) {
 	}
 }
 
+type egressProbeRoute struct {
+	name       string
+	capability egress.Capability
+}
+
+func egressProbeRoutes(p egress.Policy) []egressProbeRoute {
+	var routes []egressProbeRoute
+	for _, r := range []egressProbeRoute{
+		{"indexers", egress.CapIndexers}, {"stremio", egress.CapStremio},
+		{"debrid", egress.CapDebrid}, {"usenet", egress.CapUsenet},
+		{"metadata", egress.CapMetadata},
+	} {
+		if p.RouteEnabled(r.capability) {
+			routes = append(routes, r)
+		}
+	}
+	return routes
+}
+
 // egressWarning is the owner warning for live nodes reaching the internet
 // from different public addresses, "" when they agree (or are unknown).
 func egressWarning(nodes []cluster.Node) string {
 	byIP := map[string][]string{}
 	for _, n := range nodes {
-		if !n.Live || n.Caps.EgressIP == "" {
+		if !n.Live {
+			continue
+		}
+		ip, routed := n.Caps.EgressRoutes["debrid"]
+		if !routed {
+			ip = n.Caps.EgressDirectIP
+		}
+		if ip == "" {
 			continue
 		}
 		name := n.Name
 		if name == "" {
 			name = n.ID
 		}
-		byIP[n.Caps.EgressIP] = append(byIP[n.Caps.EgressIP], name)
+		byIP[ip] = append(byIP[ip], name)
 	}
 	if len(byIP) < 2 {
 		return ""
@@ -121,7 +176,7 @@ func egressWarning(nodes []cluster.Node) string {
 		names := slices.Sorted(slices.Values(byIP[ip]))
 		parts = append(parts, fmt.Sprintf("%s: %s", ip, strings.Join(names, ", ")))
 	}
-	return "nodes reach providers from different public addresses (" + strings.Join(parts, "; ") +
+	return "nodes use different public addresses for debrid (" + strings.Join(parts, "; ") +
 		"); a debrid account can be limited when it is used from more than one address"
 }
 

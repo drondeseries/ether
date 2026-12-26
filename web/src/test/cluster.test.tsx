@@ -153,7 +153,10 @@ describe("Server › Cluster", () => {
     expect(within(attic).queryByText("Leader")).toBeNull();
     expect(within(attic).getByLabelText("attic streams")).toHaveTextContent("2");
     expect(within(attic).getByLabelText("attic weight")).toHaveTextContent("2");
-    expect(within(attic).getByText("198.51.100.20")).toBeInTheDocument();
+    expect(within(attic).getByText("Indexers · 198.51.100.20")).toBeInTheDocument();
+    expect(within(attic).getByText("Add-ons · Unknown")).toBeInTheDocument();
+    expect(within(rowOf(nodes, "den")).getByText("Default · 203.0.113.7")).toBeInTheDocument();
+    expect(within(rowOf(nodes, "den")).getByText("Debrid · 198.51.100.20")).toBeInTheDocument();
     expect(within(attic).getByRole("button", { name: "Manage" })).toBeEnabled();
 
     const garage = rowOf(nodes, "garage");
@@ -161,6 +164,7 @@ describe("Server › Cluster", () => {
     expect(within(garage).queryByText(/Last seen/)).toBeNull();
     expect(within(garage).getByText("Version 0.8.4")).toBeInTheDocument();
     expect(within(garage).getByText("Software")).toBeInTheDocument();
+    expect(within(garage).getByText("Unclassified · 198.51.100.20")).toBeInTheDocument();
 
     // Different public addresses among live nodes are called out.
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
@@ -415,13 +419,13 @@ describe("cluster helpers", () => {
         {
           ...base,
           warnings: [
-            "nodes reach providers from different public addresses (198.51.100.2: b; 203.0.113.1: a); a debrid account can be limited when it is used from more than one address",
+            "nodes use different public addresses for debrid (198.51.100.2: b; 203.0.113.1: a); a debrid account can be limited when it is used from more than one address",
           ],
         },
         now,
       )[0],
     ).toBe(
-      "These computers reach indexers and debrid from different public addresses (198.51.100.2: b; 203.0.113.1: a). One debrid account can be limited when it is used from more than one address.",
+      "These computers use different public addresses for debrid (198.51.100.2: b; 203.0.113.1: a). One debrid account can be limited when it is used from more than one address.",
     );
   });
 

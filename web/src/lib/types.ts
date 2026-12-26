@@ -762,6 +762,11 @@ export interface ClusterNode {
     transcode: boolean;
     hwAccel?: string;
     weight?: number;
+    /** Default outbound address, independent of managed proxy routes. */
+    egressDirectIp?: string;
+    /** Active managed proxy routes mapped to their measured public addresses. */
+    egressRoutes?: Record<string, string> | null;
+    /** Legacy unclassified address from older nodes. */
     egressIp?: string;
   };
   /** Active playback sessions on the node. */

@@ -175,7 +175,11 @@ func (a *App) nodeAddrs(ctx context.Context) []string {
 }
 
 func (a *App) nodeCaps() cluster.Caps {
-	caps := cluster.Caps{Diagnostics: a.nodeDiagnostics(), Weight: a.cfg.Get().Server.ClusterWeight, EgressIP: a.egress.get()}
+	direct, routes := a.egress.snapshot()
+	caps := cluster.Caps{
+		Diagnostics: a.nodeDiagnostics(), Weight: a.cfg.Get().Server.ClusterWeight,
+		EgressIP: direct, EgressDirectIP: direct, EgressRoutes: routes,
+	}
 	if a.transcoder != nil {
 		caps.Transcode, caps.HWAccel = true, a.transcoder.HWAccel().Name
 	}
