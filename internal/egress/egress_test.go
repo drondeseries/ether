@@ -135,6 +135,26 @@ func TestRouteMatrix(t *testing.T) {
 	}
 }
 
+func TestRouteEnabledRequiresManagedProxyEnabled(t *testing.T) {
+	p := Policy{Indexers: true, LiveTV: true, Debrid: true}
+	for _, cap := range []Capability{CapIndexers, CapLiveTV, CapDebrid} {
+		if p.RouteEnabled(cap) {
+			t.Fatalf("disabled managed proxy reported capability %d as active", cap)
+		}
+	}
+	p.Enabled = true
+	for _, cap := range []Capability{CapIndexers, CapLiveTV, CapDebrid} {
+		if !p.RouteEnabled(cap) {
+			t.Fatalf("enabled managed proxy did not report capability %d as active", cap)
+		}
+	}
+	for _, cap := range []Capability{CapDirect, CapUsenet, CapMetadata, CapExtras, CapPlexTV} {
+		if p.RouteEnabled(cap) {
+			t.Fatalf("unselected capability %d reported as active", cap)
+		}
+	}
+}
+
 func TestBypassAndNoProxyForInClusterHosts(t *testing.T) {
 	prev := Current()
 	t.Cleanup(func() { Set(prev) })

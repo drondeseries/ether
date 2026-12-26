@@ -222,12 +222,17 @@ describe("Server › Cluster", () => {
     expect(within(den).getByText("Online")).toBeInTheDocument();
     expect(within(den).getByText(/VideoToolbox/)).toBeInTheDocument();
     expect(within(den).getByLabelText("den weight")).toHaveTextContent("1");
+    expect(within(den).getByText("Default · 203.0.113.7")).toBeInTheDocument();
+    expect(within(den).getByText("Debrid · 198.51.100.20")).toBeInTheDocument();
 
     const attic = rowOf(nodes, "attic");
     expect(within(attic).queryByText("Leader")).toBeNull();
     expect(within(attic).getByLabelText("attic streams")).toHaveTextContent("2");
     expect(within(attic).getByLabelText("attic weight")).toHaveTextContent("2");
-    expect(within(attic).getByText("198.51.100.20")).toBeInTheDocument();
+    expect(within(attic).getByText("Default · 203.0.113.7")).toBeInTheDocument();
+    expect(within(attic).getByText("Indexers · 198.51.100.20")).toBeInTheDocument();
+    expect(within(attic).getByText("Live TV · 192.0.2.55")).toBeInTheDocument();
+    expect(within(attic).getByText("Stremio · Unknown")).toBeInTheDocument();
     expect(within(attic).getByRole("link", { name: "attic" })).toBeInTheDocument();
 
     const garage = rowOf(nodes, "garage");
@@ -235,10 +240,11 @@ describe("Server › Cluster", () => {
     expect(within(garage).queryByText(/Last seen/)).toBeNull();
     expect(within(garage).getByText("v0.8.4")).toBeInTheDocument();
     expect(within(garage).getByText("Software")).toBeInTheDocument();
+    expect(within(garage).getByText("Unknown · 198.51.100.20")).toBeInTheDocument();
 
     // Different public addresses among live nodes are called out.
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
-    expect(screen.getByText(/different public addresses/)).toBeInTheDocument();
+    expect(screen.getByText(/Debrid:/)).toBeInTheDocument();
 
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Overview",
@@ -543,14 +549,23 @@ describe("cluster helpers", () => {
         {
           ...base,
           warnings: [
+            "nodes use different public addresses for debrid (198.51.100.2: b; 203.0.113.1: a); a debrid account can be limited when it is used from more than one address",
+          ],
+        },
+        now,
+      )[0],
+    ).toBe("Debrid: 198.51.100.2: b; 203.0.113.1: a");
+    expect(
+      clusterWarnings(
+        {
+          ...base,
+          warnings: [
             "nodes reach providers from different public addresses (198.51.100.2: b; 203.0.113.1: a); a debrid account can be limited when it is used from more than one address",
           ],
         },
         now,
       )[0],
-    ).toBe(
-      "These computers reach indexers and debrid from different public addresses (198.51.100.2: b; 203.0.113.1: a). One debrid account can be limited when it is used from more than one address.",
-    );
+    ).toBe("Debrid: 198.51.100.2: b; 203.0.113.1: a");
   });
 
   it("builds safe links to peer managers", () => {

@@ -1398,6 +1398,11 @@ export interface ClusterNode {
     acceptRemoteTranscodes?: boolean;
     hardwareEncoderWorking?: boolean;
     weight?: number;
+    /** Default outbound address, independent of managed proxy routes. */
+    egressDirectIp?: string;
+    /** Active managed proxy routes mapped to their measured public addresses. */
+    egressRoutes?: Record<string, string> | null;
+    /** Legacy unclassified address from older nodes. */
     egressIp?: string;
     /** The node is serving Live TV now. */
     liveTVWorker?: boolean;

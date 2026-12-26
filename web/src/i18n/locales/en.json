@@ -7607,7 +7607,6 @@
   "m_0f768ae5b5e230": "Stremio needs HTTPS. Ask the server owner to give this server a secure (HTTPS) address, then try again.",
   "m_0f76e5d709233d": "Pick what fills the row",
   "m_0f77c58b414bda": "Movies and TV",
-  "m_0f7806cac25fa1": "The public address this computer uses for indexers, debrid and Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} change to collections or watch state",
     "other": "{count} changes to collections or watch state"
@@ -8791,7 +8790,6 @@
   },
   "m_11ac14c2ac5620": "Loading conversations",
   "m_11ac74b74964d3": "Position & size",
-  "m_11ad1b8b864fd0": "These computers reach indexers and debrid from different public addresses ({detail}). One debrid account can be limited when it is used from more than one address.",
   "m_11ad4bbeced31b": "Size",
   "m_11ad6ead7037b0": {
     "one": "{count} watched title",

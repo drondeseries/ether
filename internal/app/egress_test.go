@@ -13,10 +13,11 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/egress"
 )
 
 func egressNode(id, ip string, live bool) cluster.Node {
-	return cluster.Node{ID: id, Name: id, Live: live, Caps: cluster.Caps{EgressIP: ip}}
+	return cluster.Node{ID: id, Name: id, Live: live, Caps: cluster.Caps{EgressIP: ip, EgressDirectIP: ip}}
 }
 
 func TestEgressWarning(t *testing.T) {
@@ -27,9 +28,49 @@ func TestEgressWarning(t *testing.T) {
 		t.Fatalf("dead node counted: %s", w)
 	}
 	w := egressWarning([]cluster.Node{egressNode("b", "198.51.100.2", true), egressNode("a", "203.0.113.1", true), egressNode("c", "203.0.113.1", true)})
-	want := "nodes reach providers from different public addresses (198.51.100.2: b; 203.0.113.1: a, c); a debrid account can be limited when it is used from more than one address"
+	want := "nodes use different public addresses for debrid (198.51.100.2: b; 203.0.113.1: a, c); a debrid account can be limited when it is used from more than one address"
 	if w != want {
 		t.Fatalf("warning %q", w)
+	}
+}
+
+func TestEgressWarningUsesEffectiveDebridRoute(t *testing.T) {
+	nodes := []cluster.Node{
+		{ID: "proxied", Name: "proxied", Live: true, Caps: cluster.Caps{EgressDirectIP: "203.0.113.1", EgressRoutes: map[string]string{"debrid": "198.51.100.2"}}},
+		{ID: "default", Name: "default", Live: true, Caps: cluster.Caps{EgressDirectIP: "203.0.113.1", EgressRoutes: map[string]string{"indexers": "198.51.100.3", "livetv": "192.0.2.55"}}},
+	}
+	if w := egressWarning(nodes); w == "" || !strings.Contains(w, "198.51.100.2: proxied; 203.0.113.1: default") {
+		t.Fatalf("different effective Debrid addresses not warned: %q", w)
+	}
+	nodes[0].Caps.EgressRoutes["debrid"] = "203.0.113.1"
+	if w := egressWarning(nodes); w != "" {
+		t.Fatalf("unrelated route difference warned: %q", w)
+	}
+	nodes[0].Caps.EgressRoutes["debrid"] = ""
+	if w := egressWarning(nodes); w != "" {
+		t.Fatalf("failed debrid route fell back to direct IP or warned: %q", w)
+	}
+	legacy := []cluster.Node{
+		{ID: "old-a", Name: "old-a", Live: true, Caps: cluster.Caps{EgressIP: "203.0.113.1"}},
+		{ID: "old-b", Name: "old-b", Live: true, Caps: cluster.Caps{EgressIP: "198.51.100.2"}},
+	}
+	if w := egressWarning(legacy); w != "" {
+		t.Fatalf("legacy unclassified addresses treated as Debrid: %q", w)
+	}
+}
+
+func TestEgressProbeRoutesOnlyIncludesEnabledServices(t *testing.T) {
+	liveOnly := egressProbeRoutes(egress.Policy{Enabled: true, LiveTV: true})
+	if len(liveOnly) != 1 || liveOnly[0].name != "livetv" {
+		t.Fatalf("Live TV-only route probes = %#v", liveOnly)
+	}
+	multi := egressProbeRoutes(egress.Policy{Enabled: true, Metadata: true, Extras: true, PlexTV: true})
+	if len(multi) != 3 || multi[0].name != "metadata" || multi[1].name != "extras" || multi[2].name != "plextv" {
+		t.Fatalf("multi-route probes = %#v", multi)
+	}
+	disabled := egressProbeRoutes(egress.Policy{Enabled: false, Indexers: true, Stremio: true, LiveTV: true, Debrid: true, Usenet: true, Metadata: true, Extras: true, PlexTV: true})
+	if len(disabled) != 0 {
+		t.Fatalf("disabled routes reported as active: %#v", disabled)
 	}
 }
 
@@ -92,8 +133,12 @@ func TestDetectEgressUsesSourcePath(t *testing.T) {
 		t.Fatalf("failed lookup returned %q", ip)
 	}
 	a.egress = &egressIP{}
-	a.egress.set("203.0.113.7")
-	if a.nodeCaps().EgressIP != "203.0.113.7" {
-		t.Fatal("egress address not heartbeated")
+	a.egress.setSnapshot("203.0.113.7", map[string]string{"livetv": "198.51.100.20"})
+	got := a.nodeCaps()
+	if got.EgressIP != "203.0.113.7" || got.EgressDirectIP != "203.0.113.7" {
+		t.Fatalf("egress address not heartbeated: %#v", got)
+	}
+	if got.EgressRoutes["livetv"] != "198.51.100.20" {
+		t.Fatalf("livetv route IP = %q", got.EgressRoutes["livetv"])
 	}
 }

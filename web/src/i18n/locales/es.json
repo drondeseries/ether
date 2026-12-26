@@ -7752,7 +7752,6 @@
   "m_0f768ae5b5e230": "Stremio necesita HTTPS. Pida al propietario del servidor que le dé a este servidor una dirección segura (HTTPS) y vuelva a intentarlo.",
   "m_0f76e5d709233d": "Elige qué muestra la fila",
   "m_0f77c58b414bda": "Películas y series",
-  "m_0f7806cac25fa1": "La dirección pública que este equipo usa para indexadores, desbridado y Usenet.",
   "m_0f787b6fd88146": {
     "many": "{count} cambios en colecciones o en el estado de reproducción",
     "one": "{count} cambio en colecciones o en el estado de reproducción",
@@ -8967,7 +8966,6 @@
   },
   "m_11ac14c2ac5620": "Cargando conversaciones",
   "m_11ac74b74964d3": "Posición y tamaño",
-  "m_11ad1b8b864fd0": "Estos equipos llegan a los indexadores y al desbridado desde direcciones públicas distintas ({detail}). Una cuenta de desbridado puede limitarse si se usa desde más de una dirección.",
   "m_11ad4bbeced31b": "Tamaño",
   "m_11ad6ead7037b0": {
     "many": "{count} títulos vistos",
