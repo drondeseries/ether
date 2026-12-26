@@ -379,6 +379,7 @@ func trailingChannelRegionCode(s string) string {
 	type regionToken struct {
 		lower          string
 		allCaps        bool
+		hasLower       bool
 		afterDelimiter bool
 	}
 	folded := foldText(s)
@@ -396,11 +397,15 @@ func trailingChannelRegionCode(s string) string {
 		afterDelim := j >= 0 && (runes[j] == '(' || runes[j] == '[' || runes[j] == '|')
 		start := i
 		hasLetter := false
+		hasLower := false
 		allUpper := true
 		for i < len(runes) && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i])) {
 			if unicode.IsLetter(runes[i]) {
 				hasLetter = true
-				if !unicode.IsUpper(runes[i]) {
+				if unicode.IsLower(runes[i]) {
+					hasLower = true
+					allUpper = false
+				} else if !unicode.IsUpper(runes[i]) {
 					allUpper = false
 				}
 			}
@@ -409,6 +414,7 @@ func trailingChannelRegionCode(s string) string {
 		toks = append(toks, regionToken{
 			lower:          strings.ToLower(string(runes[start:i])),
 			allCaps:        hasLetter && allUpper,
+			hasLower:       hasLower,
 			afterDelimiter: afterDelim,
 		})
 	}
@@ -432,8 +438,17 @@ func trailingChannelRegionCode(s string) string {
 		}
 		break
 	}
-	if idx >= 1 && (toks[idx].allCaps || toks[idx].afterDelimiter) {
-		return canonicalBroadcastRegion(toks[idx].lower)
+	if idx >= 1 {
+		hasLowerBefore := false
+		for _, t := range toks[:idx] {
+			if t.hasLower {
+				hasLowerBefore = true
+				break
+			}
+		}
+		if toks[idx].afterDelimiter || (toks[idx].allCaps && hasLowerBefore) {
+			return canonicalBroadcastRegion(toks[idx].lower)
+		}
 	}
 	return ""
 }
