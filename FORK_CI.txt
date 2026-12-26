@@ -1,0 +1,23 @@
+# Fork workflow commands
+
+Run these from a checkout with GitHub CLI authenticated to `drondeseries/ether`.
+
+## Test
+
+```sh
+gh workflow run fork-test.yml -R drondeseries/ether -f ref=main -f packages='./internal/livetv ./internal/plugins/...' -f run='' -f race=true -f postgres=false -f web=false -f sdk=false
+```
+
+## Build without publishing
+
+```sh
+gh workflow run fork-build.yml -R drondeseries/ether -f ref=main -f tag=manual-check -f version=0.4.2-beta.11 -f push=false
+```
+
+## Watch and inspect a run
+
+```sh
+run_id=$(gh run list -R drondeseries/ether --workflow fork-test.yml --limit 1 --json databaseId --jq '.[0].databaseId')
+gh run watch "$run_id" -R drondeseries/ether --exit-status
+gh run view "$run_id" -R drondeseries/ether --log-failed
+```
