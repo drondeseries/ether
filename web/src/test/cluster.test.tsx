@@ -565,7 +565,9 @@ describe("cluster helpers", () => {
         },
         now,
       )[0],
-    ).toBe("Debrid: 198.51.100.2: b; 203.0.113.1: a");
+    ).toBe(
+      "Nodes reach providers from different public addresses (198.51.100.2: b; 203.0.113.1: a); a debrid account can be limited when it is used from more than one address",
+    );
   });
 
   it("builds safe links to peer managers", () => {

@@ -399,6 +399,24 @@ func (p Policy) routes(cap Capability) bool {
 // active proxy routes.
 func (p Policy) RouteEnabled(cap Capability) bool { return p.Enabled && p.routes(cap) }
 
+// ProbeClient returns an HTTP client bound to p that strictly follows the
+// managed route for cap, ignoring host rules and bypass entries so WAN-check
+// endpoint overrides cannot skew per-service egress measurements.
+func (p Policy) ProbeClient(cap Capability, timeout time.Duration) *http.Client {
+	snap := p
+	tr := baseTransport()
+	tr.Proxy = func(_ *http.Request) (*url.URL, error) {
+		if !snap.RouteEnabled(cap) {
+			return nil, nil
+		}
+		if snap.Proxy == nil || snap.Proxy.Hostname() == "" {
+			return nil, ErrNotConfigured
+		}
+		return snap.Proxy, nil
+	}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
 func requestHost(req *http.Request) string {
 	if req == nil || req.URL == nil {
 		return ""

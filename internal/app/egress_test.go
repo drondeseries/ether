@@ -133,12 +133,23 @@ func TestDetectEgressUsesSourcePath(t *testing.T) {
 		t.Fatalf("failed lookup returned %q", ip)
 	}
 	a.egress = &egressIP{}
-	a.egress.setSnapshot("203.0.113.7", map[string]string{"livetv": "198.51.100.20"})
+	routes := map[string]string{"livetv": "198.51.100.20"}
+	gen := a.egress.generation()
+	if !a.egress.setSnapshot(gen, legacyEgressIP("203.0.113.7", routes), "203.0.113.7", routes) {
+		t.Fatal("fresh snapshot rejected")
+	}
 	got := a.nodeCaps()
-	if got.EgressIP != "203.0.113.7" || got.EgressDirectIP != "203.0.113.7" {
-		t.Fatalf("egress address not heartbeated: %#v", got)
+	if got.EgressIP != "198.51.100.20" || got.EgressDirectIP != "203.0.113.7" {
+		t.Fatalf("unexpected legacy/direct egress addresses: %#v", got)
 	}
 	if got.EgressRoutes["livetv"] != "198.51.100.20" {
 		t.Fatalf("livetv route IP = %q", got.EgressRoutes["livetv"])
+	}
+	a.egress.invalidate()
+	if got := a.nodeCaps(); got.EgressIP != "" || got.EgressDirectIP != "" || got.EgressRoutes != nil {
+		t.Fatalf("invalidated egress snapshot retained stale values: %#v", got)
+	}
+	if a.egress.setSnapshot(gen, "198.51.100.20", "203.0.113.7", routes) {
+		t.Fatal("stale generation snapshot was accepted")
 	}
 }

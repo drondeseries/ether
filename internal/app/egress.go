@@ -31,24 +31,85 @@ const egressInterval = 10 * time.Minute
 // heartbeats, which must not wait on the network.
 type egressIP struct {
 	mu     sync.Mutex
+	gen    uint64
+	legacy string
 	ip     string
 	routes map[string]string
+	wake   chan struct{}
 }
 
-func (e *egressIP) snapshot() (string, map[string]string) {
+func (e *egressIP) wakeCh() <-chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.wake == nil {
+		e.wake = make(chan struct{}, 1)
+	}
+	return e.wake
+}
+
+func (e *egressIP) generation() uint64 {
 	if e == nil {
-		return "", nil
+		return 0
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.ip, maps.Clone(e.routes)
+	return e.gen
 }
 
-func (e *egressIP) setSnapshot(ip string, routes map[string]string) {
+func (e *egressIP) snapshot() (string, string, map[string]string) {
+	if e == nil {
+		return "", "", nil
+	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.legacy, e.ip, maps.Clone(e.routes)
+}
+
+func (e *egressIP) setSnapshot(gen uint64, legacy, ip string, routes map[string]string) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.gen != gen {
+		return false
+	}
+	e.legacy = legacy
 	e.ip = ip
 	e.routes = maps.Clone(routes)
+	return true
+}
+
+// invalidate clears cached addresses and wakes runEgress so a policy change
+// cannot keep advertising obsolete routes or accept an in-flight probe.
+func (e *egressIP) invalidate() {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.gen++
+	e.legacy = ""
+	e.ip = ""
+	e.routes = nil
+	wake := e.wake
+	if wake == nil {
+		wake = make(chan struct{}, 1)
+		e.wake = wake
+	}
 	e.mu.Unlock()
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
+}
+
+func legacyEgressIP(direct string, routes map[string]string) string {
+	for _, name := range []string{"indexers", "stremio", "livetv", "debrid", "usenet"} {
+		if ip, ok := routes[name]; ok {
+			return ip
+		}
+	}
+	return direct
 }
 
 // detectEgress finds the public address for one outbound capability ("" when
@@ -74,9 +135,11 @@ func (a *App) runEgress(ctx context.Context) {
 		return
 	}
 	log := a.log.With("component", "cluster")
+	wake := a.egress.wakeCh()
 	t := time.NewTicker(egressInterval)
 	defer t.Stop()
 	for {
+		gen := a.egress.generation()
 		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		policy := egress.Current()
 		type result struct {
@@ -88,7 +151,7 @@ func (a *App) runEgress(ctx context.Context) {
 		var wg sync.WaitGroup
 		probe := func(route string, capability egress.Capability) {
 			defer wg.Done()
-			wan := remote.NewWANDetector(policy.SnapshotClient(capability, 10*time.Second), log)
+			wan := remote.NewWANDetector(policy.ProbeClient(capability, 10*time.Second), log)
 			results <- result{route: route, ip: a.detectEgress(dctx, wan)}
 		}
 		wg.Add(len(probes) + 1)
@@ -114,10 +177,14 @@ func (a *App) runEgress(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		a.egress.setSnapshot(direct, routes)
+		if !a.egress.setSnapshot(gen, legacyEgressIP(direct, routes), direct, routes) {
+			// Policy changed while probing; re-probe immediately.
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-wake:
 		case <-t.C:
 		}
 	}

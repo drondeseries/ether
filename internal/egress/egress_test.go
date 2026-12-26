@@ -155,6 +155,36 @@ func TestRouteEnabledRequiresManagedProxyEnabled(t *testing.T) {
 	}
 }
 
+func TestProbeClientIgnoresHostRulesAndBypass(t *testing.T) {
+	proxyURL, err := url.Parse("http://proxy.example:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := Policy{
+		Enabled: true,
+		Proxy:   proxyURL,
+		Debrid:  true,
+		Bypass:  []string{"v4.plex.tv"},
+		rules: []hostRule{
+			{host: "v4.plex.tv", proxy: nil, err: nil},
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, "https://v4.plex.tv/ip", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	debridTr := p.ProbeClient(CapDebrid, time.Second).Transport.(*http.Transport)
+	got, err := debridTr.Proxy(req)
+	if err != nil || got == nil || got.String() != proxyURL.String() {
+		t.Fatalf("Debrid probe bypassed proxy: %v, %v", got, err)
+	}
+	directTr := p.ProbeClient(CapDirect, time.Second).Transport.(*http.Transport)
+	got, err = directTr.Proxy(req)
+	if err != nil || got != nil {
+		t.Fatalf("Direct probe unexpectedly used proxy: %v, %v", got, err)
+	}
+}
+
 func TestBypassAndNoProxyForInClusterHosts(t *testing.T) {
 	prev := Current()
 	t.Cleanup(func() { Set(prev) })
