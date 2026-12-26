@@ -3763,7 +3763,6 @@
   "m_0f74874d1788db": "Mikä tahansa kieli",
   "m_0f768ae5b5e230": "Stremio tarvitsee HTTPS:n. Pyydä palvelimen omistajaa antamaan tälle palvelimelle suojattu (HTTPS) osoite ja yritä uudelleen.",
   "m_0f77c58b414bda": "Elokuvat ja sarjat",
-  "m_0f7806cac25fa1": "Julkinen osoite, jota tämä tietokone käyttää indeksoijille, debridille ja Usenetille.",
   "m_0f787b6fd88146": {
     "one": "{count} muutos kokoelmiin tai katselutilaan",
     "other": "{count} muutosta kokoelmiin tai katselutilaan"
@@ -4340,7 +4339,6 @@
     "other": "Kierrättää {count} nimikettä viikoittain"
   },
   "m_11ac14c2ac5620": "Ladataan keskusteluja",
-  "m_11ad1b8b864fd0": "Nämä tietokoneet tavoittavat indeksoijat ja debridin eri julkisista osoitteista ({detail}). Debrid-tiliä voidaan rajoittaa, kun sitä käytetään useammasta kuin yhdestä osoitteesta.",
   "m_11ad4bbeced31b": "Koko",
   "m_11ad9fef45e261": "Jätä ne nollaan. Ether valitsee jo nopean ensimmäisen tavun ja kuinka pitkälle luetaan etukäteen. Muuta niitä vain, jos toisto pätkii.",
   "m_11adce24e2dcc0": "Uudelleenkatselu",

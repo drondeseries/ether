@@ -3862,7 +3862,6 @@
   "m_0f74874d1788db": "Qualsiasi lingua",
   "m_0f768ae5b5e230": "Stremio richiede HTTPS. Chieda al proprietario del server di dare a questo server un indirizzo sicuro (HTTPS), poi riprovi.",
   "m_0f77c58b414bda": "Film e serie",
-  "m_0f7806cac25fa1": "L'indirizzo pubblico che questo computer usa per indicizzatori, debrid e Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} modifica a raccolte o stato di visione",
     "many": "{count} modifiche a raccolte o stato di visione",
@@ -4457,7 +4456,6 @@
     "other": "Ruota {count} titoli ogni settimana"
   },
   "m_11ac14c2ac5620": "Caricamento delle conversazioni",
-  "m_11ad1b8b864fd0": "Questi computer raggiungono gli indicizzatori e il debrid da indirizzi pubblici diversi ({detail}). Un account debrid può essere limitato se viene usato da più di un indirizzo.",
   "m_11ad4bbeced31b": "Dimensione",
   "m_11ad9fef45e261": "Lasciali a 0. Ether sceglie già un primo byte rapido e quanto leggere in anticipo. Cambiali solo se la riproduzione va a scatti.",
   "m_11adce24e2dcc0": "Rivisioni",

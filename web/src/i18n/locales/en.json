@@ -3772,7 +3772,6 @@
   "m_0f74874d1788db": "Any language",
   "m_0f768ae5b5e230": "Stremio needs HTTPS. Ask the server owner to give this server a secure (HTTPS) address, then try again.",
   "m_0f77c58b414bda": "Movies and TV",
-  "m_0f7806cac25fa1": "The public address this computer uses for indexers, debrid and Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} change to collections or watch state",
     "other": "{count} changes to collections or watch state"
@@ -4349,7 +4348,6 @@
     "other": "Rotates {count} titles weekly"
   },
   "m_11ac14c2ac5620": "Loading conversations",
-  "m_11ad1b8b864fd0": "These computers reach indexers and debrid from different public addresses ({detail}). One debrid account can be limited when it is used from more than one address.",
   "m_11ad4bbeced31b": "Size",
   "m_11ad9fef45e261": "Leave these at 0. Ether already chooses a fast first byte and how far to read ahead. Change them only when a player stutters.",
   "m_11adce24e2dcc0": "Rewatching",

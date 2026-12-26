@@ -3763,7 +3763,6 @@
   "m_0f74874d1788db": "Alle språk",
   "m_0f768ae5b5e230": "Stremio krever HTTPS. Be servereieren gi denne serveren en sikker (HTTPS) adresse, og prøv igjen.",
   "m_0f77c58b414bda": "Filmer og serier",
-  "m_0f7806cac25fa1": "Den offentlige adressen denne datamaskinen bruker for indekserere, debrid og Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} endring i samlinger eller visningsstatus",
     "other": "{count} endringer i samlinger eller visningsstatus"
@@ -4340,7 +4339,6 @@
     "other": "Roterer {count} titler ukentlig"
   },
   "m_11ac14c2ac5620": "Laster inn samtaler",
-  "m_11ad1b8b864fd0": "Disse datamaskinene når indekserere og debrid fra ulike offentlige adresser ({detail}). En debrid-konto kan bli begrenset når den brukes fra mer enn én adresse.",
   "m_11ad4bbeced31b": "Størrelse",
   "m_11ad9fef45e261": "La dem stå på 0. Ether velger allerede en rask første byte og hvor langt det leses frem. Endre dem bare hvis avspillingen hakker.",
   "m_11adce24e2dcc0": "Gjenseing",

@@ -3961,7 +3961,6 @@
   "m_0f74874d1788db": "Dowolny język",
   "m_0f768ae5b5e230": "Stremio wymaga HTTPS. Poproś właściciela serwera, aby nadał temu serwerowi bezpieczny adres (HTTPS), i spróbuj ponownie.",
   "m_0f77c58b414bda": "Filmy i seriale",
-  "m_0f7806cac25fa1": "Publiczny adres, którego ten komputer używa dla indeksatorów, debrid i Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} zmiana w kolekcjach lub stanie oglądania",
     "few": "{count} zmiany w kolekcjach lub stanie oglądania",
@@ -4574,7 +4573,6 @@
     "other": "Co tydzień rotuje {count} tytułu"
   },
   "m_11ac14c2ac5620": "Wczytywanie rozmów",
-  "m_11ad1b8b864fd0": "Te komputery docierają do indeksatorów i debrid z różnych adresów publicznych ({detail}). Konto debrid może zostać ograniczone, gdy jest używane z więcej niż jednego adresu.",
   "m_11ad4bbeced31b": "Rozmiar",
   "m_11ad9fef45e261": "Zostaw 0. Ether sam wybiera szybki pierwszy bajt i jak daleko czytać z wyprzedzeniem. Zmieniaj je tylko, gdy odtwarzanie się zacina.",
   "m_11adce24e2dcc0": "Ponowne oglądanie",

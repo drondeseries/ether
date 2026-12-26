@@ -3862,7 +3862,6 @@
   "m_0f74874d1788db": "Toute langue",
   "m_0f768ae5b5e230": "Stremio a besoin de HTTPS. Demandez au propriétaire du serveur de donner à ce serveur une adresse sécurisée (HTTPS), puis réessayez.",
   "m_0f77c58b414bda": "Films et séries",
-  "m_0f7806cac25fa1": "L'adresse publique que cet ordinateur utilise pour les indexeurs, le débridage et Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} modification des collections ou de l'état de lecture",
     "many": "{count} modifications des collections ou de l'état de lecture",
@@ -4457,7 +4456,6 @@
     "other": "Fait tourner {count} titres chaque semaine"
   },
   "m_11ac14c2ac5620": "Chargement des conversations",
-  "m_11ad1b8b864fd0": "Ces ordinateurs joignent les indexeurs et le débridage depuis des adresses publiques différentes ({detail}). Un compte de débridage peut être limité s'il est utilisé depuis plusieurs adresses.",
   "m_11ad4bbeced31b": "Taille",
   "m_11ad9fef45e261": "Laissez ces valeurs à 0. Ether choisit déjà un premier octet rapide et la distance de lecture anticipée. Ne les changez que si la lecture saccade.",
   "m_11adce24e2dcc0": "Revisionnage",
