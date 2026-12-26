@@ -1,0 +1,163 @@
+name: Fork Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to test
+        required: true
+        type: string
+        default: beta
+      packages:
+        description: Space-separated Go package patterns (leave empty to skip Go tests)
+        required: false
+        type: string
+        default: ./internal/livetv ./internal/plugins/...
+      run:
+        description: Optional go test -run regex
+        required: false
+        type: string
+        default: ""
+      race:
+        description: Run Go tests with -race
+        required: false
+        type: boolean
+        default: true
+      postgres:
+        description: Also run Go tests against PostgreSQL 14
+        required: false
+        type: boolean
+        default: false
+      web:
+        description: Run web console typecheck and vitest suite
+        required: false
+        type: boolean
+        default: false
+      sdk:
+        description: Run TypeScript SDK tests
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: Go tests
+    if: inputs.packages != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GOEXPERIMENT: simd
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go tests
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          RUN_PATTERN: ${{ inputs.run }}
+          RACE: ${{ inputs.race }}
+        run: |
+          read -r -a pkgs <<< "$PACKAGES"
+          args=(-v -count=1)
+          if [ "$RACE" = "true" ]; then
+            export GOFLAGS="-gcflags=modernc.org/...=-d=checkptr=0"
+            args+=(-race)
+          fi
+          if [ -n "$RUN_PATTERN" ]; then
+            args+=(-run "$RUN_PATTERN")
+          fi
+          go test "${args[@]}" "${pkgs[@]}"
+
+  go-postgres:
+    name: Go tests (PostgreSQL 14)
+    if: inputs.postgres && inputs.packages != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:14
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether -d ether"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      GOEXPERIMENT: simd
+      ETHER_TEST_POSTGRES: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run Go tests (PostgreSQL)
+        shell: bash
+        env:
+          PACKAGES: ${{ inputs.packages }}
+          RUN_PATTERN: ${{ inputs.run }}
+        run: |
+          read -r -a pkgs <<< "$PACKAGES"
+          args=(-v -count=1)
+          if [ -n "$RUN_PATTERN" ]; then
+            args+=(-run "$RUN_PATTERN")
+          fi
+          go test "${args[@]}" "${pkgs[@]}"
+
+  web:
+    name: Web console
+    if: inputs.web
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm --dir web exec tsc -b
+      - name: Test
+        run: pnpm --dir web test -- --run
+
+  sdk:
+    name: TypeScript SDK
+    if: inputs.sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test TypeScript SDK
+        run: npm --prefix sdk/typescript test
