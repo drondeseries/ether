@@ -7615,7 +7615,6 @@
   "m_0f768ae5b5e230": "Stremio kræver HTTPS. Bed serverejeren give denne server en sikker (HTTPS) adresse, og prøv igen.",
   "m_0f76e5d709233d": "Vælg rækkens indhold",
   "m_0f77c58b414bda": "Film og serier",
-  "m_0f7806cac25fa1": "Den offentlige adresse denne computer bruger til indeksere, debrid og Usenet.",
   "m_0f787b6fd88146": {
     "one": "{count} ændring af samlinger eller visningsstatus",
     "other": "{count} ændringer af samlinger eller visningsstatus"
@@ -8800,7 +8799,6 @@
   },
   "m_11ac14c2ac5620": "Indlæser samtaler",
   "m_11ac74b74964d3": "Placering og størrelse",
-  "m_11ad1b8b864fd0": "Disse computere når indeksere og debrid fra forskellige offentlige adresser ({detail}). En debrid-konto kan blive begrænset, når den bruges fra mere end én adresse.",
   "m_11ad4bbeced31b": "Størrelse",
   "m_11ad6ead7037b0": {
     "one": "{count} set titel",

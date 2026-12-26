@@ -7921,7 +7921,6 @@
   "m_0f768ae5b5e230": "Stremio potřebuje HTTPS. Požádejte vlastníka serveru, aby tomuto serveru nastavil zabezpečenou (HTTPS) adresu, a zkuste to znovu.",
   "m_0f76e5d709233d": "Vyberte obsah řádku",
   "m_0f77c58b414bda": "Filmy a seriály",
-  "m_0f7806cac25fa1": "Veřejná adresa, kterou tento počítač používá pro indexery, debrid a Usenet.",
   "m_0f787b6fd88146": {
     "few": "{count} změny kolekcí nebo stavu sledování",
     "many": "{count} změny kolekcí nebo stavu sledování",
@@ -9168,7 +9167,6 @@
   },
   "m_11ac14c2ac5620": "Načítají se konverzace",
   "m_11ac74b74964d3": "Poloha a velikost",
-  "m_11ad1b8b864fd0": "Tyto počítače sahají na indexery a debrid z různých veřejných adres ({detail}). Účet debrid může být omezen, když se používá z více než jedné adresy.",
   "m_11ad4bbeced31b": "Velikost",
   "m_11ad6ead7037b0": {
     "few": "{count} zhlédnuté tituly",

@@ -191,10 +191,13 @@ func (a *App) nodeAddrs(ctx context.Context) []string {
 
 func (a *App) nodeCaps() cluster.Caps {
 	cfg := a.cfg.Get()
+	direct, routes := a.egress.snapshot()
 	caps := cluster.Caps{
 		LiveTVPlacement:        true,
 		Weight:                 cfg.Server.ClusterWeight,
-		EgressIP:               a.egress.get(),
+		EgressIP:               direct,
+		EgressDirectIP:         direct,
+		EgressRoutes:           routes,
 		WebPlayers:             a.nodeWebPlayers(cfg),
 		AcceptRemoteTranscodes: cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg),
 	}
