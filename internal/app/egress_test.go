@@ -57,6 +57,13 @@ func TestEgressWarningUsesEffectiveDebridRoute(t *testing.T) {
 	if w := egressWarning(legacy); w != "" {
 		t.Fatalf("legacy unclassified addresses treated as Debrid: %q", w)
 	}
+	liveTVOnly := []cluster.Node{
+		{ID: "main", Name: "main", Live: true, Caps: cluster.Caps{EgressDirectIP: "203.0.113.1"}},
+		{ID: "tv", Name: "tv", Live: true, Caps: cluster.Caps{Roles: config.NodeRoles{config.RoleLiveTV}, EgressDirectIP: "45.38.16.202"}},
+	}
+	if w := egressWarning(liveTVOnly); w != "" {
+		t.Fatalf("Live TV-only node triggered Debrid warning: %q", w)
+	}
 }
 
 func TestEgressProbeRoutesOnlyIncludesEnabledServices(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/remote"
 )
@@ -236,7 +237,7 @@ func egressProbeRoutes(p egress.Policy) []egressProbeRoute {
 func egressWarning(nodes []cluster.Node) string {
 	byIP := map[string][]string{}
 	for _, n := range nodes {
-		if !n.Live {
+		if !n.Live || !n.Caps.Roles.Has(config.RoleSource) {
 			continue
 		}
 		ip, routed := n.Caps.EgressRoutes["debrid"]
