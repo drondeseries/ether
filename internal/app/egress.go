@@ -30,12 +30,13 @@ const egressInterval = 10 * time.Minute
 // egressIP caches this node's Default and per-route public addresses for
 // heartbeats, which must not wait on the network.
 type egressIP struct {
-	mu     sync.Mutex
-	gen    uint64
-	legacy string
-	ip     string
-	routes map[string]string
-	wake   chan struct{}
+	mu        sync.Mutex
+	gen       uint64
+	policyKey string
+	legacy    string
+	ip        string
+	routes    map[string]string
+	wake      chan struct{}
 }
 
 func (e *egressIP) wakeCh() <-chan struct{} {
@@ -80,13 +81,23 @@ func (e *egressIP) setSnapshot(gen uint64, legacy, ip string, routes map[string]
 	return true
 }
 
-// invalidate clears cached addresses and wakes runEgress so a policy change
-// cannot keep advertising obsolete routes or accept an in-flight probe.
-func (e *egressIP) invalidate() {
+// updatePolicyKey invalidates cached addresses and wakes runEgress only when
+// the effective outbound routing key changes after initialization.
+func (e *egressIP) updatePolicyKey(key string) bool {
 	if e == nil {
-		return
+		return false
 	}
 	e.mu.Lock()
+	if e.policyKey == key {
+		e.mu.Unlock()
+		return false
+	}
+	first := e.policyKey == ""
+	e.policyKey = key
+	if first {
+		e.mu.Unlock()
+		return false
+	}
 	e.gen++
 	e.legacy = ""
 	e.ip = ""
@@ -101,6 +112,7 @@ func (e *egressIP) invalidate() {
 	case wake <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 func legacyEgressIP(direct string, routes map[string]string) string {
@@ -139,6 +151,11 @@ func (a *App) runEgress(ctx context.Context) {
 	t := time.NewTicker(egressInterval)
 	defer t.Stop()
 	for {
+		// Coalesce any wake signal queued before this probe cycle starts.
+		select {
+		case <-wake:
+		default:
+		}
 		gen := a.egress.generation()
 		dctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		policy := egress.Current()
