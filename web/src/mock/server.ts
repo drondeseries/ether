@@ -3274,7 +3274,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     // Mirrors internal/app egressWarning: live nodes' effective Debrid address.
     const byIP = new Map<string, string[]>();
     for (const n of nodes) {
-      if (!n.live) continue;
+      if (!n.live || (n.caps.roles?.length && !n.caps.roles.includes("source"))) continue;
       const routed = n.caps.egressRoutes?.debrid;
       const ip = routed !== undefined ? routed : n.caps.egressDirectIp;
       if (ip) byIP.set(ip, [...(byIP.get(ip) ?? []), n.name]);
