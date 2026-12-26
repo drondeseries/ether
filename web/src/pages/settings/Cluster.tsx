@@ -393,9 +393,7 @@ export function runtimeFresh(at: string, now = Date.now()): boolean {
 }
 
 function translateClusterWarning(w: string): string {
-  const m =
-    /^nodes use different public addresses for debrid \(([^)]*)\)/.exec(w) ??
-    /^nodes reach providers from different public addresses \(([^)]*)\)/.exec(w);
+  const m = /^nodes use different public addresses for debrid \(([^)]*)\)/.exec(w);
   if (m) return `${t("Debrid")}: ${m[1] ?? ""}`;
   return w.charAt(0).toUpperCase() + w.slice(1);
 }
