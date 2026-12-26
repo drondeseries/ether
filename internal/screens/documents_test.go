@@ -403,7 +403,7 @@ func TestLiveTablesSmartLeagueSelection(t *testing.T) {
 		return []core.LiveEventTable{{Title: title, Columns: []string{"Team"}, Rows: [][]string{{"A"}}}}
 	}
 
-	readStandings := func(hub *fakeHub, favs []string, params map[string]string) map[string]any {
+	readStandingsRaw := func(hub *fakeHub, favs []string, params map[string]string) (DataResponse, map[string]any) {
 		t.Helper()
 		svc := NewService(ServiceOptions{
 			Hub:       detailHub{fakeHub: hub},
@@ -422,14 +422,22 @@ func TestLiveTablesSmartLeagueSelection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := json.Marshal(res.Sources["standings"])
-		if err != nil {
-			t.Fatal(err)
-		}
 		var out map[string]any
-		if err := json.Unmarshal(raw, &out); err != nil {
-			t.Fatal(err)
+		if res.Sources["standings"] != nil {
+			raw, err := json.Marshal(res.Sources["standings"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &out); err != nil {
+				t.Fatal(err)
+			}
 		}
+		return res, out
+	}
+
+	readStandings := func(hub *fakeHub, favs []string, params map[string]string) map[string]any {
+		t.Helper()
+		_, out := readStandingsRaw(hub, favs, params)
 		return out
 	}
 
@@ -502,10 +510,17 @@ func TestLiveTablesSmartLeagueSelection(t *testing.T) {
 		t.Fatalf("case 3 opening = %v, want nhl", got3["opening"])
 	}
 
-	// 4. Explicit league param overrides auto-selection.
-	got4 := readStandings(hub3, []string{"org.ether.sports:sports:team:lal"}, map[string]string{"league": "nfl"})
+	// 4. Explicit league param overrides auto-selection and makes only one standings request.
+	hubExplicit := &fakeHub{
+		events:         hub3.events,
+		tablesByLeague: hub3.tablesByLeague,
+	}
+	got4 := readStandings(hubExplicit, []string{"org.ether.sports:sports:team:lal"}, map[string]string{"league": "nfl"})
 	if got4["opening"] != "nfl" {
 		t.Fatalf("case 4 opening = %v, want nfl", got4["opening"])
+	}
+	if len(hubExplicit.standingsReq) != 1 || hubExplicit.standingsReq[0] != "nfl" {
+		t.Fatalf("case 4 standingsReq = %v, want [nfl]", hubExplicit.standingsReq)
 	}
 
 	// 5. No favorites and no live games -> falls back to plugin default ("").
@@ -521,5 +536,122 @@ func TestLiveTablesSmartLeagueSelection(t *testing.T) {
 	tables5, _ := got5["tables"].([]any)
 	if len(tables5) != 1 || tables5[0].(map[string]any)["title"] != "Default Standings" {
 		t.Fatalf("case 5 tables = %v, want Default Standings", tables5)
+	}
+
+	// 6. First candidate fails with non-NotFound error, second has a table -> returns second table without error.
+	hubFirstErr := &fakeHub{
+		events: hub3.events,
+		standingsErrByLeague: map[string]error{
+			"nba": errors.New("upstream 500"),
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"nfl": mkTable("NFL Standings"),
+		},
+	}
+	res6, got6 := readStandingsRaw(hubFirstErr, []string{"org.ether.sports:sports:team:lal"}, nil)
+	if _, hasErr := res6.Errors["standings"]; hasErr {
+		t.Fatalf("case 6 unexpected source error: %v", res6.Errors["standings"])
+	}
+	if got6["opening"] != "nfl" {
+		t.Fatalf("case 6 opening = %v, want nfl", got6["opening"])
+	}
+	tables6, _ := got6["tables"].([]any)
+	if len(tables6) != 1 || tables6[0].(map[string]any)["title"] != "NFL Standings" {
+		t.Fatalf("case 6 tables = %v, want NFL Standings", tables6)
+	}
+
+	// 7. Candidate fails, no other candidate has a table, plugin default ("") has a table -> returns default without error.
+	hubFallbackAfterErr := &fakeHub{
+		events: []core.LiveEvent{
+			{ID: "org.ether.sports:sports:nba1", Feed: "sports", League: core.LiveEventLeague{ID: "nba", Name: "NBA"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "lal", Name: "Lakers", EntityID: "lal"}}},
+		},
+		standingsErrByLeague: map[string]error{
+			"nba": errors.New("upstream 500"),
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"": mkTable("Default Standings"),
+		},
+	}
+	res7, got7 := readStandingsRaw(hubFallbackAfterErr, []string{"org.ether.sports:sports:team:lal"}, nil)
+	if _, hasErr := res7.Errors["standings"]; hasErr {
+		t.Fatalf("case 7 unexpected source error: %v", res7.Errors["standings"])
+	}
+	if got7["opening"] != "" {
+		t.Fatalf("case 7 opening = %v, want empty string", got7["opening"])
+	}
+	tables7, _ := got7["tables"].([]any)
+	if len(tables7) != 1 || tables7[0].(map[string]any)["title"] != "Default Standings" {
+		t.Fatalf("case 7 tables = %v, want Default Standings", tables7)
+	}
+
+	// 8. Candidate fails and plugin default returns no table -> reports source error.
+	hubAllFail := &fakeHub{
+		events: hubFallbackAfterErr.events,
+		standingsErrByLeague: map[string]error{
+			"nba": errors.New("upstream 500"),
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{},
+	}
+	res8, _ := readStandingsRaw(hubAllFail, []string{"org.ether.sports:sports:team:lal"}, nil)
+	if srcErr, hasErr := res8.Errors["standings"]; !hasErr || srcErr.Code == "" {
+		t.Fatalf("case 8 expected standings source error, got %+v (hasErr=%v)", srcErr, hasErr)
+	}
+
+	// 9. Candidates are probed concurrently and higher priority wins even when lower priority returns first.
+	nbaEntered := make(chan struct{})
+	nflEntered := make(chan struct{})
+	nflReturned := make(chan struct{})
+	hubConcurrent := &fakeHub{
+		events: []core.LiveEvent{
+			{ID: "org.ether.sports:sports:nfl1", Feed: "sports", League: core.LiveEventLeague{ID: "nfl", Name: "NFL"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "dal", Name: "Dallas", EntityID: "dal"}}},
+			{ID: "org.ether.sports:sports:nba1", Feed: "sports", League: core.LiveEventLeague{ID: "nba", Name: "NBA"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "lal", Name: "Lakers", EntityID: "lal"}}},
+		},
+		standingsFn: func(pctx context.Context, league string) ([]core.LiveEventTable, error) {
+			switch league {
+			case "nba":
+				close(nbaEntered)
+				select {
+				case <-nflEntered:
+				case <-pctx.Done():
+					return nil, pctx.Err()
+				case <-time.After(2 * time.Second):
+					return nil, errors.New("timed out waiting for concurrent nfl probe")
+				}
+				select {
+				case <-nflReturned:
+				case <-pctx.Done():
+					return nil, pctx.Err()
+				case <-time.After(2 * time.Second):
+					return nil, errors.New("timed out waiting for nfl probe to return")
+				}
+				return mkTable("NBA Standings"), nil
+			case "nfl":
+				close(nflEntered)
+				select {
+				case <-nbaEntered:
+				case <-pctx.Done():
+					return nil, pctx.Err()
+				case <-time.After(2 * time.Second):
+					return nil, errors.New("timed out waiting for concurrent nba probe")
+				}
+				defer close(nflReturned)
+				return mkTable("NFL Standings"), nil
+			default:
+				return nil, nil
+			}
+		},
+	}
+	res9, got9 := readStandingsRaw(hubConcurrent, []string{"org.ether.sports:sports:team:lal"}, nil)
+	if _, hasErr := res9.Errors["standings"]; hasErr {
+		t.Fatalf("case 9 unexpected source error: %v", res9.Errors["standings"])
+	}
+	if got9["opening"] != "nba" {
+		t.Fatalf("case 9 opening = %v, want nba (higher priority over faster nfl)", got9["opening"])
 	}
 }

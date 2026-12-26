@@ -1109,8 +1109,9 @@ func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, e
 		explicit = prefer
 	}
 	var (
-		tables  []core.LiveEventTable
-		opening string
+		tables   []core.LiveEventTable
+		opening  string
+		firstErr error
 	)
 	if explicit != "" {
 		var err error
@@ -1149,23 +1150,65 @@ func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, e
 				addCand(ev.League.ID)
 			}
 		}
-		for _, cand := range candidates {
-			t, err := hub.Standings(ctx, rc.viewer, pluginID, feed, cand)
-			if err != nil && !errors.Is(err, core.ErrNotFound) {
-				return nil, err
+		if len(candidates) > 0 {
+			type probeResult struct {
+				idx    int
+				tables []core.LiveEventTable
+				err    error
 			}
-			if len(t) > 0 {
-				tables = t
-				opening = cand
-				break
+			probeCtx, cancel := context.WithCancel(ctx)
+			ch := make(chan probeResult, len(candidates))
+			var wg sync.WaitGroup
+			for i, cand := range candidates {
+				wg.Add(1)
+				go func(idx int, lg string) {
+					defer wg.Done()
+					t, err := hub.Standings(probeCtx, rc.viewer, pluginID, feed, lg)
+					ch <- probeResult{idx: idx, tables: t, err: err}
+				}(i, cand)
 			}
+			results := make([]probeResult, len(candidates))
+			done := make([]bool, len(candidates))
+			next := 0
+			for range candidates {
+				r := <-ch
+				results[r.idx] = r
+				done[r.idx] = true
+				for next < len(candidates) && done[next] {
+					cur := results[next]
+					if cur.err != nil {
+						if !errors.Is(cur.err, core.ErrNotFound) && firstErr == nil {
+							firstErr = cur.err
+						}
+						next++
+						continue
+					}
+					if len(cur.tables) > 0 {
+						tables = cur.tables
+						opening = candidates[next]
+						break
+					}
+					next++
+				}
+				if len(tables) > 0 {
+					break
+				}
+			}
+			cancel()
+			wg.Wait()
 		}
 		if len(tables) == 0 {
-			var err error
-			tables, err = hub.Standings(ctx, rc.viewer, pluginID, feed, "")
-			if err != nil && !errors.Is(err, core.ErrNotFound) {
-				return nil, err
+			t, err := hub.Standings(ctx, rc.viewer, pluginID, feed, "")
+			if err != nil {
+				if !errors.Is(err, core.ErrNotFound) && firstErr == nil {
+					firstErr = err
+				}
+			} else if len(t) > 0 {
+				tables = t
 			}
+		}
+		if len(tables) == 0 && firstErr != nil {
+			return nil, firstErr
 		}
 	}
 

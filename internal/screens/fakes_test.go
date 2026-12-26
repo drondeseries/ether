@@ -8,15 +8,17 @@ import (
 )
 
 type fakeHub struct {
-	mu             sync.Mutex
-	events         []core.LiveEvent
-	tables         []core.LiveEventTable
-	tablesByLeague map[string][]core.LiveEventTable
-	entities       []core.LiveEventEntity
-	eventCalls     int
-	eventReqs      []EventQuery
-	standingsReq   []string
-	entityReqs     []EntityQuery
+	mu                   sync.Mutex
+	events               []core.LiveEvent
+	tables               []core.LiveEventTable
+	tablesByLeague       map[string][]core.LiveEventTable
+	standingsErrByLeague map[string]error
+	standingsFn          func(ctx context.Context, league string) ([]core.LiveEventTable, error)
+	entities             []core.LiveEventEntity
+	eventCalls           int
+	eventReqs            []EventQuery
+	standingsReq         []string
+	entityReqs           []EntityQuery
 }
 
 func (f *fakeHub) Events(_ context.Context, _ *core.User, q EventQuery) ([]core.LiveEvent, error) {
@@ -37,12 +39,20 @@ func (f *fakeHub) Events(_ context.Context, _ *core.User, q EventQuery) ([]core.
 	return out, nil
 }
 
-func (f *fakeHub) Standings(_ context.Context, _ *core.User, _, _, league string) ([]core.LiveEventTable, error) {
+func (f *fakeHub) Standings(ctx context.Context, _ *core.User, _, _, league string) ([]core.LiveEventTable, error) {
 	f.mu.Lock()
 	f.standingsReq = append(f.standingsReq, league)
+	fn := f.standingsFn
+	errByLeague := f.standingsErrByLeague
 	byLeague := f.tablesByLeague
 	tables := f.tables
 	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, league)
+	}
+	if err := errByLeague[league]; err != nil {
+		return nil, err
+	}
 	if byLeague != nil {
 		return byLeague[league], nil
 	}
