@@ -1,0 +1,120 @@
+name: Fork Docker Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to build
+        required: true
+        type: string
+        default: beta
+      tag:
+        description: Image tag for ghcr.io/drondeseries/ether:<tag> (blank uses test-<short-sha>)
+        required: false
+        type: string
+        default: ""
+      version:
+        description: VERSION build-arg embedded in Ether binary
+        required: true
+        type: string
+        default: 0.4.2-beta.11
+      push:
+        description: Push image to ghcr.io/drondeseries/ether
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build Docker image (linux/amd64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Resolve image metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          SHORT_SHA=$(git rev-parse --short=10 HEAD)
+          IMAGE_NAME=$(printf '%s' "$REPO" | tr '[:upper:]' '[:lower:]')
+          if [ -n "$INPUT_TAG" ]; then
+            TAG=$(printf '%s' "$INPUT_TAG" | sed 's/[^a-zA-Z0-9._-]/-/g')
+          else
+            TAG="test-${SHORT_SHA}"
+          fi
+          FULL_IMAGE="ghcr.io/${IMAGE_NAME}:${TAG}"
+          {
+            echo "short_sha=${SHORT_SHA}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "tag=${TAG}"
+            echo "full_image=${FULL_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Target image: ${FULL_IMAGE} (VERSION=${{ inputs.version }}, COMMIT=${SHORT_SHA})"
+
+      - name: Cache bundled ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: dist/ffmpeg/linux-amd64
+          key: ffmpeg-linux-amd64-${{ hashFiles('packaging/ffmpeg.lock.json') }}
+
+      - name: Fetch bundled ffmpeg
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/fetch-ffmpeg.sh linux-amd64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: ${{ inputs.push }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: ${{ inputs.push }}
+          tags: ${{ steps.meta.outputs.full_image }}
+          build-args: |
+            VERSION=${{ inputs.version }}
+            COMMIT=${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.event.repository.html_url }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=ether-linux-amd64
+          cache-to: type=gha,mode=max,scope=ether-linux-amd64
+          provenance: false
+          sbom: false
+
+      - name: Summary
+        run: |
+          {
+            echo "### Ether Fork Docker Build"
+            echo "- **Image:** \`${{ steps.meta.outputs.full_image }}\`"
+            echo "- **Ref:** \`${{ inputs.ref }}\` (\`${{ steps.meta.outputs.short_sha }}\`)"
+            echo "- **Version arg:** \`${{ inputs.version }}\`"
+            echo "- **Pushed:** \`${{ inputs.push }}\`"
+            if [ "${{ inputs.push }}" = "true" ]; then
+              echo ""
+              echo "\`\`\`bash"
+              echo "docker pull ${{ steps.meta.outputs.full_image }}"
+              echo "\`\`\`"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
