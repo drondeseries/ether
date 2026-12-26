@@ -133,6 +133,7 @@ func TestDetectEgressUsesSourcePath(t *testing.T) {
 		t.Fatalf("failed lookup returned %q", ip)
 	}
 	a.egress = &egressIP{}
+	a.egress.updatePolicyKey("policy-a")
 	routes := map[string]string{"livetv": "198.51.100.20"}
 	gen := a.egress.generation()
 	if !a.egress.setSnapshot(gen, legacyEgressIP("203.0.113.7", routes), "203.0.113.7", routes) {
@@ -145,7 +146,15 @@ func TestDetectEgressUsesSourcePath(t *testing.T) {
 	if got.EgressRoutes["livetv"] != "198.51.100.20" {
 		t.Fatalf("livetv route IP = %q", got.EgressRoutes["livetv"])
 	}
-	a.egress.invalidate()
+	if a.egress.updatePolicyKey("policy-a") {
+		t.Fatal("unchanged policy invalidated egress snapshot")
+	}
+	if got := a.nodeCaps(); got.EgressDirectIP != "203.0.113.7" {
+		t.Fatalf("unchanged policy cleared egress snapshot: %#v", got)
+	}
+	if !a.egress.updatePolicyKey("policy-b") {
+		t.Fatal("changed policy did not invalidate egress snapshot")
+	}
 	if got := a.nodeCaps(); got.EgressIP != "" || got.EgressDirectIP != "" || got.EgressRoutes != nil {
 		t.Fatalf("invalidated egress snapshot retained stale values: %#v", got)
 	}
