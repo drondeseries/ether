@@ -381,3 +381,145 @@ func TestPluginRecordPushKeepsPluginNamespace(t *testing.T) {
 		}
 	}
 }
+
+type staticFavorites []string
+
+func (f staticFavorites) ListEntityKeys(context.Context, *core.User) ([]string, error) {
+	return []string(f), nil
+}
+
+func TestLiveTablesSmartLeagueSelection(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 11, 24, 1, 0, 0, 0, time.UTC)
+	reg := NewDocRegistry(DocRegistryOptions{})
+	rec, files := sportsDocsRecord(t)
+	if err := reg.Sync(rec, files, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := ClientInfo{Frontend: "vela", Renderer: 19, Locale: "en"}
+	viewer := &core.User{ID: 7}
+
+	mkTable := func(title string) []core.LiveEventTable {
+		return []core.LiveEventTable{{Title: title, Columns: []string{"Team"}, Rows: [][]string{{"A"}}}}
+	}
+
+	readStandings := func(hub *fakeHub, favs []string, params map[string]string) map[string]any {
+		t.Helper()
+		svc := NewService(ServiceOptions{
+			Hub:       detailHub{fakeHub: hub},
+			Favorites: staticFavorites(favs),
+			Documents: reg,
+			Now:       func() time.Time { return now },
+		})
+		res, err := svc.Data(ctx, viewer, DataRequest{
+			Kind:       "screen",
+			ID:         "sports",
+			Page:       "index",
+			Sources:    []string{"standings"},
+			Params:     params,
+			ClientInfo: client,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(res.Sources["standings"])
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// 1. 3 live leagues (nfl, nba, epl), viewer follows NBA team -> picks nba first.
+	hub3 := &fakeHub{
+		events: []core.LiveEvent{
+			{ID: "org.ether.sports:sports:nfl1", Feed: "sports", League: core.LiveEventLeague{ID: "nfl", Name: "NFL"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "dal", Name: "Dallas", EntityID: "dal"}, {ID: "phi", Name: "Philly", EntityID: "phi"}}},
+			{ID: "org.ether.sports:sports:nba1", Feed: "sports", League: core.LiveEventLeague{ID: "nba", Name: "NBA"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "lal", Name: "Lakers", EntityID: "lal"}, {ID: "bos", Name: "Celtics", EntityID: "bos"}}},
+			{ID: "org.ether.sports:sports:epl1", Feed: "sports", League: core.LiveEventLeague{ID: "epl", Name: "Premier League"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "ars", Name: "Arsenal", EntityID: "ars"}, {ID: "che", Name: "Chelsea", EntityID: "che"}}},
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"nfl": mkTable("NFL Standings"),
+			"nba": mkTable("NBA Standings"),
+			"epl": mkTable("EPL Standings"),
+		},
+	}
+	got1 := readStandings(hub3, []string{"org.ether.sports:sports:team:lal"}, nil)
+	if got1["opening"] != "nba" {
+		t.Fatalf("case 1 opening = %v, want nba (full=%v)", got1["opening"], got1)
+	}
+	lg1, _ := got1["league"].(map[string]any)
+	if lg1["id"] != "nba" {
+		t.Fatalf("case 1 league = %v, want nba", lg1)
+	}
+	list1, _ := got1["leagues"].([]any)
+	if len(list1) != 3 || list1[0].(map[string]any)["id"] != "nba" {
+		t.Fatalf("case 1 leagues = %v, want 3 live leagues with nba first", list1)
+	}
+
+	// 2. No live favorite; viewer follows epl team playing today while nfl is live -> picks epl.
+	hubFavToday := &fakeHub{
+		events: []core.LiveEvent{
+			{ID: "org.ether.sports:sports:nfl1", Feed: "sports", League: core.LiveEventLeague{ID: "nfl", Name: "NFL"}, Start: "2026-11-24T00:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStateIn},
+				Competitors: []core.LiveEventCompetitor{{ID: "dal", Name: "Dallas", EntityID: "dal"}}},
+			{ID: "org.ether.sports:sports:epl1", Feed: "sports", League: core.LiveEventLeague{ID: "epl", Name: "Premier League"}, Start: "2026-11-24T12:00:00Z",
+				Status:      core.LiveEventStatus{State: core.LiveEventStatePre},
+				Competitors: []core.LiveEventCompetitor{{ID: "ars", Name: "Arsenal", EntityID: "ars"}}},
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"nfl": mkTable("NFL Standings"),
+			"epl": mkTable("EPL Standings"),
+		},
+	}
+	got2 := readStandings(hubFavToday, []string{"org.ether.sports:sports:team:ars"}, nil)
+	if got2["opening"] != "epl" {
+		t.Fatalf("case 2 opening = %v, want epl", got2["opening"])
+	}
+
+	// 3. No favorites; ufc (no standings) + nhl (has standings) live -> skips ufc and picks nhl.
+	hubSkipEmpty := &fakeHub{
+		events: []core.LiveEvent{
+			{ID: "org.ether.sports:sports:ufc1", Feed: "sports", League: core.LiveEventLeague{ID: "ufc", Name: "UFC"}, Start: "2026-11-24T00:00:00Z",
+				Status: core.LiveEventStatus{State: core.LiveEventStateIn}},
+			{ID: "org.ether.sports:sports:nhl1", Feed: "sports", League: core.LiveEventLeague{ID: "nhl", Name: "NHL"}, Start: "2026-11-24T00:00:00Z",
+				Status: core.LiveEventStatus{State: core.LiveEventStateIn}},
+		},
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"nhl": mkTable("NHL Standings"),
+		},
+	}
+	got3 := readStandings(hubSkipEmpty, nil, nil)
+	if got3["opening"] != "nhl" {
+		t.Fatalf("case 3 opening = %v, want nhl", got3["opening"])
+	}
+
+	// 4. Explicit league param overrides auto-selection.
+	got4 := readStandings(hub3, []string{"org.ether.sports:sports:team:lal"}, map[string]string{"league": "nfl"})
+	if got4["opening"] != "nfl" {
+		t.Fatalf("case 4 opening = %v, want nfl", got4["opening"])
+	}
+
+	// 5. No favorites and no live games -> falls back to plugin default ("").
+	hubEmpty := &fakeHub{
+		tablesByLeague: map[string][]core.LiveEventTable{
+			"": mkTable("Default Standings"),
+		},
+	}
+	got5 := readStandings(hubEmpty, nil, nil)
+	if got5["opening"] != "" {
+		t.Fatalf("case 5 opening = %v, want empty string", got5["opening"])
+	}
+	tables5, _ := got5["tables"].([]any)
+	if len(tables5) != 1 || tables5[0].(map[string]any)["title"] != "Default Standings" {
+		t.Fatalf("case 5 tables = %v, want Default Standings", tables5)
+	}
+}
