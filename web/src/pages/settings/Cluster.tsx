@@ -173,12 +173,7 @@ function RuntimeObservation({
 
 function translateClusterWarning(w: string): string {
   const m = /^nodes use different public addresses for debrid \(([^)]*)\)/.exec(w);
-  if (m) {
-    return t(
-      "These computers use different public addresses for debrid ({detail}). One debrid account can be limited when it is used from more than one address.",
-      { detail: m[1] ?? "" },
-    );
-  }
+  if (m) return `${t("Debrid")}: ${m[1] ?? ""}`;
   return w.charAt(0).toUpperCase() + w.slice(1);
 }
 
@@ -745,7 +740,7 @@ function Nodes({
               key: "ip",
               header: t("Source address"),
               cell: (n) => (
-                <code className="block text-xs text-fg-muted" title={t("Default and managed proxy route public addresses.")}>
+                <code className="block text-xs text-fg-muted">
                   <span className="block text-xs sm:hidden">{t("Source address")}</span>
                   {(() => {
                     const caps = n.caps;
@@ -756,20 +751,24 @@ function Nodes({
                       (caps?.egressDirectIp !== undefined || caps?.egressRoutes !== undefined);
                     if (!hasCurrent)
                       return caps?.egressIp ? (
-                        <span className="block">{t("Unclassified")} · {caps.egressIp}</span>
+                        <span className="block">
+                          {t("Unknown")} · {caps.egressIp}
+                        </span>
                       ) : (
                         "—"
                       );
                     const labels: Record<string, string> = {
                       indexers: t("Indexers"),
-                      stremio: t("Add-ons"),
+                      stremio: t("Stremio"),
                       debrid: t("Debrid"),
                       usenet: t("Usenet"),
                       metadata: t("Metadata"),
                     };
                     return (
                       <>
-                        <span className="block">{t("Default")} · {caps.egressDirectIp || t("Unknown")}</span>
+                        <span className="block">
+                          {t("Default")} · {caps.egressDirectIp || t("Unknown")}
+                        </span>
                         {Object.entries(caps.egressRoutes ?? {}).map(([route, ip]) => (
                           <span className="block" key={route}>
                             {labels[route] ?? route} · {ip || t("Unknown")}

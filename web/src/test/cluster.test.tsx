@@ -154,7 +154,7 @@ describe("Server › Cluster", () => {
     expect(within(attic).getByLabelText("attic streams")).toHaveTextContent("2");
     expect(within(attic).getByLabelText("attic weight")).toHaveTextContent("2");
     expect(within(attic).getByText("Indexers · 198.51.100.20")).toBeInTheDocument();
-    expect(within(attic).getByText("Add-ons · Unknown")).toBeInTheDocument();
+    expect(within(attic).getByText("Stremio · Unknown")).toBeInTheDocument();
     expect(within(rowOf(nodes, "den")).getByText("Default · 203.0.113.7")).toBeInTheDocument();
     expect(within(rowOf(nodes, "den")).getByText("Debrid · 198.51.100.20")).toBeInTheDocument();
     expect(within(attic).getByRole("button", { name: "Manage" })).toBeEnabled();
@@ -164,11 +164,11 @@ describe("Server › Cluster", () => {
     expect(within(garage).queryByText(/Last seen/)).toBeNull();
     expect(within(garage).getByText("Version 0.8.4")).toBeInTheDocument();
     expect(within(garage).getByText("Software")).toBeInTheDocument();
-    expect(within(garage).getByText("Unclassified · 198.51.100.20")).toBeInTheDocument();
+    expect(within(garage).getByText("Unknown · 198.51.100.20")).toBeInTheDocument();
 
     // Different public addresses among live nodes are called out.
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
-    expect(screen.getByText(/different public addresses/)).toBeInTheDocument();
+    expect(screen.getByText(/Debrid:/)).toBeInTheDocument();
 
     expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
       "Overview",
@@ -424,9 +424,7 @@ describe("cluster helpers", () => {
         },
         now,
       )[0],
-    ).toBe(
-      "These computers use different public addresses for debrid (198.51.100.2: b; 203.0.113.1: a). One debrid account can be limited when it is used from more than one address.",
-    );
+    ).toBe("Debrid: 198.51.100.2: b; 203.0.113.1: a");
   });
 
   it("builds safe links to peer managers", () => {
