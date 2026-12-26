@@ -1044,7 +1044,7 @@ func splitEventID(id string) (string, string, string) {
 
 func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, error) {
 	feed, _ := src.Args["feed"].(string)
-	league := rc.b.text(src.Args, "league")
+	reqLeague := rc.b.text(src.Args, "league")
 	prefer := rc.b.text(src.Args, "prefer")
 	hub := rc.s.hubDeps()
 	if hub == nil {
@@ -1104,7 +1104,7 @@ func (rc *readCtx) liveTables(ctx context.Context, src screendoc.Source) (any, e
 		addLeague(e.League, LeagueView{})
 	}
 
-	explicit := league
+	explicit := reqLeague
 	if explicit == "" {
 		explicit = prefer
 	}
