@@ -21,6 +21,9 @@ func (a *App) applyOutbound(c config.Config) {
 }
 
 func outboundEgressKey(o config.Outbound) string {
+	if !o.Enabled {
+		return "disabled"
+	}
 	b, _ := json.Marshal(struct {
 		Enabled  bool   `json:"enabled"`
 		URL      string `json:"url"`

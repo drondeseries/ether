@@ -161,4 +161,8 @@ func TestDetectEgressUsesSourcePath(t *testing.T) {
 	if a.egress.setSnapshot(gen, "198.51.100.20", "203.0.113.7", routes) {
 		t.Fatal("stale generation snapshot was accepted")
 	}
+	if outboundEgressKey(config.Outbound{Enabled: false, URL: "http://a:8080", Debrid: true}) !=
+		outboundEgressKey(config.Outbound{Enabled: false, URL: "http://b:9090", LiveTV: true}) {
+		t.Fatal("disabled outbound policy key changed for inactive fields")
+	}
 }
