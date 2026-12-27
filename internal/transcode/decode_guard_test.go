@@ -110,6 +110,29 @@ func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
 		}
 	})
 
+	t.Run("codec packet corrupt without stream does not suppress video warnings", func(t *testing.T) {
+		for _, videoStream := range []int{0, -1} {
+			guard := newDecodeCorruption(videoStream)
+			guard.observe("Vorbis setup header packet corrupt (codebooks).")
+			warn := "[hevc @ 0x1] Could not find ref with POC 42"
+			guard.observe(warn)
+			if got := guard.trigger(); got != warn {
+				t.Errorf("videoStream=%d: Vorbis packet corrupt suppressed video warning: got %q, want %q", videoStream, got, warn)
+			}
+		}
+	})
+
+	t.Run("live HLS video stream index is treated as unstable", func(t *testing.T) {
+		vod := runSpec{Info: core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Index: 2}}}}
+		if got := decodeGuardVideoStream(vod); got != 2 {
+			t.Errorf("VOD video stream = %d, want 2", got)
+		}
+		liveHLS := runSpec{LiveInput: true, Info: core.MediaInfo{Container: "hls", Streams: []core.StreamInfo{{Type: "video", Index: 0}}}}
+		if got := decodeGuardVideoStream(liveHLS); got != -1 {
+			t.Errorf("live HLS video stream = %d, want -1", got)
+		}
+	})
+
 	t.Run("packet corruption matches non-zero video stream index", func(t *testing.T) {
 		match := newDecodeCorruption(2)
 		match.observe("[in#0/mpegts @ 0x1] Packet corrupt (stream = 2, dts = 12345), dropping it.")

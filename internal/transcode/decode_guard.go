@@ -102,6 +102,16 @@ type decodeCorruption struct {
 	inputCorrupt atomic.Bool
 }
 
+func decodeGuardVideoStream(spec runSpec) int {
+	if spec.LiveInput && spec.Info.Container == "hls" {
+		return -1
+	}
+	if v := spec.Info.Video(); v != nil {
+		return v.Index
+	}
+	return -1
+}
+
 func newDecodeCorruption(videoStream int) *decodeCorruption {
 	return &decodeCorruption{ready: make(chan struct{}), videoStream: videoStream}
 }
@@ -204,9 +214,30 @@ func corruptPacketStreamIndex(l string) (int, bool) {
 				return n, true
 			}
 		}
-		return -1, true
+		return -1, false
 	}
 	return -1, false
+}
+
+func notifyOnRead(r io.Reader, fn func()) io.Reader {
+	if fn == nil {
+		return r
+	}
+	return &readNotifier{r: r, fn: fn}
+}
+
+type readNotifier struct {
+	r    io.Reader
+	once sync.Once
+	fn   func()
+}
+
+func (n *readNotifier) Read(p []byte) (int, error) {
+	read, err := n.r.Read(p)
+	if read > 0 {
+		n.once.Do(n.fn)
+	}
+	return read, err
 }
 
 func parseLeadingInt(s string) (int, bool) {

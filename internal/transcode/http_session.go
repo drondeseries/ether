@@ -755,11 +755,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
-		videoStream := -1
-		if v := spec.Info.Video(); v != nil {
-			videoStream = v.Index
-		}
-		corruption := newDecodeCorruption(videoStream)
+		corruption := newDecodeCorruption(decodeGuardVideoStream(spec))
 		var hwDecode bool
 		var args []string
 		var hardwareInit hardwareInitCheck
@@ -957,12 +953,17 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				},
 			}
 			// Only Matroska can be cut between two whole clusters when a card fails.
-			if spec.usesHW() && httpContentType(spec.Info, spec.Decision) == "video/x-matroska" {
+			contentType := httpContentType(spec.Info, spec.Decision)
+			if (spec.usesHW() || hwDecode) && contentType == "video/x-matroska" {
 				copyErr = copyHTTPMatroskaNotify(fw, io.MultiReader(bytes.NewReader(buf[:n]), input), corruption.markHealthy)
 			} else {
 				_, copyErr = fw.Write(buf[:n])
 				if copyErr == nil && readErr == nil {
-					_, copyErr = io.Copy(fw, input)
+					if hwDecode {
+						_, copyErr = io.Copy(fw, notifyOnRead(input, corruption.markHealthy))
+					} else {
+						_, copyErr = io.Copy(fw, input)
+					}
 				}
 			}
 			clientWriteFailed = fw.failed
