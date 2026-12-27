@@ -1615,6 +1615,14 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		}
 		launchAttempted = true
 		proc, err = start()
+		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+			!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(preferredHW.devices()) == 1 &&
+			spec.usesHardwarePipeline() && launchCtx.Err() == nil {
+			spec.hardwareOvercommit = true
+			r.spec = spec
+			proc, err = start()
+		}
 		if errors.Is(err, errVAAPIUHDDecodeBusy) {
 			if r.previewTap != nil {
 				r.previewTap.finish(nil)
@@ -1626,14 +1634,6 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			}
 			r.spec = spec
 			args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
-			proc, err = start()
-		}
-		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
-			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
-			!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(runHW.devices()) == 1 &&
-			spec.usesHardwarePipeline() && launchCtx.Err() == nil {
-			spec.hardwareOvercommit = true
-			r.spec = spec
 			proc, err = start()
 		}
 	}
