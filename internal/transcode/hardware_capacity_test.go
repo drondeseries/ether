@@ -100,6 +100,40 @@ func TestHardwareEncodeWeight(t *testing.T) {
 	if weight != 0 {
 		t.Errorf("copy with hardware decode charged %d units", weight)
 	}
+	probe := Command{Args: testEncodeArgs(AccelVAAPI, "h264_vaapi"), hardwareProbe: true}
+	if _, budget, got := hardwareCommand(probe); got != 1 || budget != integratedEncodeBudget {
+		t.Errorf("bare hardware probe charged %d/%d units, want 1/%d", got, budget, integratedEncodeBudget)
+	}
+	calibrated := probe
+	calibrated.hardwareLoad = uhd
+	if _, _, got := hardwareCommand(calibrated); got != integratedEncodeBudget {
+		t.Errorf("calibrated 4K Main10 probe charged %d units, want %d", got, integratedEncodeBudget)
+	}
+}
+
+func TestHardwareProbeAdmittedAlongsideActiveViewer(t *testing.T) {
+	gate := &hardwareCapacity{}
+	log := slog.New(slog.DiscardHandler)
+	viewer := Command{
+		Args:         []string{"-c:v", "h264_vaapi", "-vaapi_device", DefaultVAAPIDevice},
+		hardwareLoad: hardwareLoad{width: 1920, height: 1080, speed: 2.5},
+	}
+	res, err := gate.acquire(t.Context(), viewer, log)
+	if err != nil {
+		t.Fatalf("viewer acquire failed: %v", err)
+	}
+	defer res.release()
+
+	probe := Command{
+		Args:           testEncodeArgs(AccelVAAPI, "h264_vaapi"),
+		hardwareDevice: DefaultVAAPIDevice,
+		hardwareProbe:  true,
+	}
+	probeRes, err := gate.acquire(t.Context(), probe, log)
+	if err != nil {
+		t.Fatalf("1-frame VAAPI probe blocked behind active viewer: %v", err)
+	}
+	probeRes.release()
 }
 
 func TestAMDVAAPIUHDDecodeReservationFollowsInputAndProcess(t *testing.T) {

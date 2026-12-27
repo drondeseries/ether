@@ -148,6 +148,9 @@ func hardwareCommand(c Command) (device string, budget, weight int) {
 	if c.hardwareDecodeOnly {
 		return device, budget, 0
 	}
+	if c.hardwareProbe && c.hardwareLoad.width <= 0 && c.hardwareLoad.height <= 0 {
+		return device, budget, streams
+	}
 	return device, budget, streams * c.hardwareLoad.weight(budget)
 }
 
