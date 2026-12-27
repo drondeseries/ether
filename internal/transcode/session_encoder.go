@@ -1634,7 +1634,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			curSpec := spec
 			initCheck := hardwareInitCheckFor(args)
 			return startHardwareCommand(launchCtx, s.m.runner, Command{Path: runHW.ffmpeg, Args: args, Dir: runDir, Stdout: stdout,
-				hardwareOwner: curSpec.hardwareOwner, hardwareReservation: curSpec.hardwareReservation, hardwareLoad: curSpec.hardwareLoad(), hardwareDevice: curSpec.Accel.Device, hardwareTry: true, hardwareWait: &hardwareWait,
+				hardwareOwner: curSpec.hardwareOwner, hardwareReservation: curSpec.hardwareReservation, hardwareLoad: curSpec.hardwareLoad(), hardwareDevice: curSpec.Accel.Device, hardwareTry: true, hardwareOvercommit: curSpec.hardwareOvercommit, hardwareWait: &hardwareWait,
 				hardwareRejectedParameters: func() bool {
 					stderr.Flush()
 					diagnostics := r.stderr.String()
@@ -1734,7 +1734,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 				}
 				if spec.hardwareReservation != nil {
 					hardwareRecovery = true
-				} else {
+				} else if len(hw.devices()) > 1 {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}
@@ -1746,7 +1746,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 						capacityBusy = make(map[continuationAttempt]bool)
 					}
 					capacityBusy[continuationAttempt{routeFor(spec.Accel), spec.hardwareLoad().height}] = true
-				} else {
+				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(hw.devices()) > 1 {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}

@@ -777,7 +777,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			cmd := Command{Path: hw.ffmpeg, Args: args, Stdout: pw, Stderr: spec.Features.vaapiVulkan.watch(args, stderrLines)}
 			// Progressive encodes use normal priority. The output pipe
 			// backpressures them when the client has enough media.
-			cmd.hardwareLoad, cmd.hardwareDevice, cmd.hardwareTry = spec.hardwareLoad(), spec.Accel.Device, true
+			cmd.hardwareLoad, cmd.hardwareDevice, cmd.hardwareTry, cmd.hardwareOvercommit = spec.hardwareLoad(), spec.Accel.Device, true, spec.hardwareOvercommit
 			cmd.hardwareOwner = hardwareOwner{s.m, s.id}
 			cmd.hardwareRejectedParameters = func() bool {
 				stderrLines.Flush()
@@ -813,7 +813,9 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			retry := !busySoftware && spec.usesHardwarePipeline() && r.Context().Err() == nil
 			if retry {
 				if errors.Is(err, errHardwareCapacity) {
-					busy[routeFor(spec.Accel)] = true
+					if len(root.devices()) > 1 || spec.hardwareOvercommit {
+						busy[routeFor(spec.Accel)] = true
+					}
 				} else {
 					s.gpuFailover.rejectFor(s.m, spec.Accel, "graphics processor could not start")
 				}

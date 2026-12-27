@@ -461,7 +461,7 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 			reason = dec.faultReason
 		case errors.Is(err, ErrInputChanged) && dec.videoStarved.Load():
 			reason = "The graphics hardware stopped delivering pictures after the video changed"
-		case dec.processExited() && !errors.Is(err, io.EOF):
+		case dec.processExited() && !errors.Is(err, io.EOF) && (dec.hasHardwareFault() || dec.unsupportedHardwareDecode()):
 			reason = "The graphics hardware stopped processing the video"
 		default:
 			return frame, err
@@ -489,7 +489,7 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 			if fault && dec.cardFault() {
 				d.manager.RecordHardwareFailure(d.accel)
 			}
-			if !fault || dec.cardFault() {
+			if fault && dec.cardFault() && !dec.processExited() {
 				coolDownHardwareProcess(dec.proc)
 			}
 		}
