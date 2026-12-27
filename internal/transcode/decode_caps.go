@@ -843,11 +843,15 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 		size = "1920x1080"
 	}
 	args := []string{"-f", "lavfi", "-i", "color=size=" + size + ":rate=25,format=" + pixel, "-frames:v", "2", "-an", "-c:v", enc, "-threads", "1", "-pix_fmt", pixel, "-profile:v", profile}
+	transfer := ""
 	switch {
 	case strings.HasSuffix(k.variant, ":hdr"), dolbyProfile == "8.1":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "smpte2084")
+		transfer = "smpte2084"
 	case strings.HasSuffix(k.variant, ":hlg"), dolbyProfile == "8.4":
-		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", "arib-std-b67")
+		transfer = "arib-std-b67"
+	}
+	if transfer != "" {
+		args = append(args, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_trc", transfer)
 	}
 	switch enc {
 	case "libx264":
@@ -859,7 +863,11 @@ func (c *decodeProbeCache) probe(ctx context.Context, k decodeKey) (bool, string
 			args = append(args, "-x264-params", "cabac=1:8x8dct=1")
 		}
 	case "libx265":
-		args = append(args, "-preset", "ultrafast", "-x265-params", "pools=none:frame-threads=1:log-level=error")
+		x265Params := "pools=none:frame-threads=1:log-level=error"
+		if transfer != "" {
+			x265Params += ":colorprim=bt2020:transfer=" + transfer + ":colormatrix=bt2020nc"
+		}
+		args = append(args, "-preset", "ultrafast", "-x265-params", x265Params)
 	case "libsvtav1":
 		args = append(args, "-preset", "12", "-svtav1-params", "lp=1")
 	case "libaom-av1":

@@ -443,3 +443,68 @@ func TestSourceDecodeRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeSampleSetsHEVCVUITransferParams(t *testing.T) {
+	for _, tc := range []struct {
+		variant string
+		want    string
+	}{
+		{"1080p:hdr", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"},
+		{"2160p:dv81", "colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"},
+		{"1080p:hlg", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"},
+		{"2160p:dv84", "colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc"},
+	} {
+		t.Run(tc.variant, func(t *testing.T) {
+			var gotParams string
+			r := sourceProbeTestRunner{run: func(_ context.Context, cmd Command) error {
+				if cmd.Path == "ffmpeg" {
+					for i := 0; i+1 < len(cmd.Args); i++ {
+						if cmd.Args[i] == "-x265-params" {
+							gotParams = cmd.Args[i+1]
+						}
+					}
+					return errors.New("stop after capture")
+				}
+				return errors.New("unexpected")
+			}}
+			c := newDecodeProbeCache(r, "ffmpeg", "ffprobe", t.TempDir(), map[string]bool{"libx265": true})
+			c.ctx = t.Context()
+			c.doviTool = "dovi_tool"
+			c.probe(t.Context(), decodeKey{
+				operation: "decode",
+				variant:   tc.variant,
+				accel:     AccelQSV,
+				codec:     "hevc",
+				profile:   "main 10",
+				pixel:     "yuv420p10le",
+				depth:     10,
+			})
+			if !strings.Contains(gotParams, tc.want) {
+				t.Fatalf("-x265-params = %q, want substring %q", gotParams, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecodeStoreIgnoresStaleTransferVerificationFailure(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Now()
+	c := &decodeProbeCache{
+		ctx:   t.Context(),
+		db:    db,
+		build: "test-build",
+		now:   func() time.Time { return now },
+	}
+	staleKey := decodeKey{operation: "decode", variant: "2160p:hdr", accel: AccelQSV, codec: "hevc", profile: "main 10", pixel: "yuv420p10le", depth: 10}
+	realKey := decodeKey{operation: "decode", variant: "1080p", accel: AccelQSV, codec: "h264", profile: "high 10", pixel: "yuv420p10le", depth: 10}
+	retry := capabilityRetry{at: now.Add(time.Hour), attempts: 1}
+	c.saveResult(staleKey, false, "sample size or color transfer verification failed", retry)
+	c.saveResult(realKey, false, "hardware decode/download probe failed: unsupported (-3)", retry)
+
+	if _, _, _, ok := c.loadResult(staleKey); ok {
+		t.Fatal("stale transfer verification failure was returned from cache instead of re-probing")
+	}
+	if got, _, _, ok := c.loadResult(realKey); !ok || got {
+		t.Fatalf("real hardware failure cache hit = (%v, ok=%v), want (false, ok=true)", got, ok)
+	}
+}
