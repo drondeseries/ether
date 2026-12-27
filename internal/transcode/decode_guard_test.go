@@ -35,6 +35,81 @@ func TestHardwareDecodeCorruption(t *testing.T) {
 	}
 }
 
+func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
+	bitstreamWarnings := []string{
+		"[hevc @ 0x1] Could not find ref with POC 42",
+		"[hevc @ 0x1] Error constructing the frame RPS.",
+		"[hevc @ 0x1] First slice in a frame missing.",
+		"[hevc @ 0x1] Skipping invalid undecodable NALU: 1",
+	}
+	hardwareFaults := []string{
+		"[h264 @ 0x1] hardware accelerator failed to decode picture",
+		"[hevc @ 0x1] Failed to sync surface 0x7",
+		"[hevc @ 0x1] Failed to issue decode: 1 (operation failed)",
+		"[hevc_qsv @ 0x1] Error during QSV decoding.: GPU Hang (-21)",
+	}
+	inputCorruptionLines := []string{
+		"[in#0/matroska,webm @ 0x1] 0x00 at pos 8770125071 (0x20abd7d0f) invalid as first byte of an EBML number",
+		"[hevc @ 0x1] Invalid NAL unit size (0 > 133550).",
+		"[hevc @ 0x1] Error splitting the input into NAL units.",
+		"[matroska,webm @ 0x1] EBML header parsing failed",
+		"[in#0/matroska,webm @ 0x1] corrupt input packet in stream 0",
+	}
+
+	t.Run("mid-run healthy decode ignores bitstream warnings", func(t *testing.T) {
+		guard := newDecodeCorruption()
+		guard.markHealthy()
+		for _, line := range bitstreamWarnings {
+			guard.observe(line)
+		}
+		if got := guard.trigger(); got != "" {
+			t.Fatalf("healthy decode triggered on bitstream warning: %q", got)
+		}
+	})
+
+	t.Run("mid-run healthy decode still triggers on hardware faults", func(t *testing.T) {
+		for _, fault := range hardwareFaults {
+			guard := newDecodeCorruption()
+			guard.markHealthy()
+			for _, line := range bitstreamWarnings {
+				guard.observe(line)
+			}
+			guard.observe(fault)
+			if got := guard.trigger(); got != fault {
+				t.Errorf("trigger = %q, want %q", got, fault)
+			}
+		}
+	})
+
+	t.Run("startup input corruption suppresses follow-on bitstream warnings", func(t *testing.T) {
+		for _, inputErr := range inputCorruptionLines {
+			guard := newDecodeCorruption()
+			guard.observe(inputErr)
+			for _, line := range bitstreamWarnings {
+				guard.observe(line)
+			}
+			if got := guard.trigger(); got != "" {
+				t.Errorf("input corruption %q failed to suppress bitstream warning: %q", inputErr, got)
+			}
+		}
+	})
+
+	t.Run("startup input corruption still triggers on hardware faults", func(t *testing.T) {
+		for _, fault := range []string{
+			"[h264 @ 0x1] hardware accelerator failed to decode picture",
+			"[hevc @ 0x1] Failed to sync surface 0x7",
+		} {
+			guard := newDecodeCorruption()
+			guard.observe("[hevc @ 0x1] Invalid NAL unit size (0 > 133550).")
+			guard.observe("[hevc @ 0x1] Could not find ref with POC 42")
+			guard.observe(fault)
+			if got := guard.trigger(); got != fault {
+				t.Errorf("trigger = %q, want %q", got, fault)
+			}
+		}
+	})
+}
+
 func TestUnindexedRestartKeepsVAAPIEncode(t *testing.T) {
 	saved := sysfsDRM
 	sysfsDRM = t.TempDir()
