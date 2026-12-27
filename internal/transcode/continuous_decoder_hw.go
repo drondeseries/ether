@@ -50,6 +50,7 @@ type liveDecodeGraph struct {
 	input                            []string
 	filters                          []string
 	cpuDeinterlace, cpuScale, gpuPad bool
+	hardwareOvercommit               bool
 }
 
 func liveFit(f RawFormat) (string, string) {
@@ -261,6 +262,12 @@ func (m *Manager) openLiveDecoder(st *hardwareState, ctx context.Context, r Deco
 	if state.FallbackReason() == "" {
 		devices := st.devices()
 		formatExcluded := 0
+		type overcommitDecodeCandidate struct {
+			candidate *hardwareState
+			graph     liveDecodeGraph
+			key       liveDecodeSpeedKey
+		}
+		var overcommit *overcommitDecodeCandidate
 		for _, candidate := range devices {
 			route, softwareFormat := liveDecodeAdmission(candidate, r.InputVideo)
 			if softwareFormat {
@@ -301,9 +308,31 @@ func (m *Manager) openLiveDecoder(st *hardwareState, ctx context.Context, r Deco
 			}
 			if errors.Is(err, errHardwareCapacity) || errors.Is(err, errVAAPIUHDDecodeBusy) {
 				busy = true
+				if !errors.Is(err, errVAAPIUHDDecodeBusy) && overcommit == nil {
+					overcommit = &overcommitDecodeCandidate{candidate: candidate, graph: graph, key: key}
+				}
 			} else {
 				reason = "The graphics hardware video reader could not start"
 				state.failover.reject(candidate.hw, reason)
+			}
+		}
+		if overcommit != nil && cached.hardware == nil {
+			overcommit.graph.hardwareOvercommit = true
+			dec, err := m.startRawDecoderFor(overcommit.candidate, ctx, r, u, overcommit.graph)
+			if err == nil {
+				dec.liveSpeedKey = overcommit.key
+				if trial.hardware != nil {
+					dec.liveTrialExpiry = m.liveDecodeSpeeds.expiry(trial)
+				}
+				state.failover.emit(m, r.SessionID, st.hw, overcommit.candidate.hw, "")
+				return dec, overcommit.candidate.hw, nil
+			}
+			if ctx.Err() != nil {
+				return nil, cpu, err
+			}
+			if !errors.Is(err, errHardwareCapacity) && !errors.Is(err, errVAAPIUHDDecodeBusy) {
+				reason = "The graphics hardware video reader could not start"
+				state.failover.reject(overcommit.candidate.hw, reason)
 			}
 		}
 		if trial.hardware != nil {
@@ -345,7 +374,9 @@ func liveHardwareFault(line string) string {
 	l := strings.ToLower(line)
 	for _, failure := range []string{"failed setup for format", "no device available for decoder",
 		"error creating a mfx session", "device setup failed for decoder", "failed to get hw surface",
-		"mfx_err_device_failed", "cuda_error", "failed to sync surface"} {
+		"mfx_err_device_failed", "cuda_error", "failed to sync surface",
+		"hardware accelerator failed to decode", "failed to get number of decode surfaces",
+		"failed to initialise vaapi", "failed to initialize vaapi"} {
 		if strings.Contains(l, failure) {
 			return "The graphics hardware could not decode this video"
 		}

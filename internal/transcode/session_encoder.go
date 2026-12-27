@@ -1628,6 +1628,14 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
 			proc, err = start()
 		}
+		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+			!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(runHW.devices()) == 1 &&
+			spec.usesHardwarePipeline() && launchCtx.Err() == nil {
+			spec.hardwareOvercommit = true
+			r.spec = spec
+			proc, err = start()
+		}
 	}
 	// Run age excludes source preparation, admission and the process start call.
 	r.started = time.Now()
@@ -1708,7 +1716,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 						capacityBusy = make(map[continuationAttempt]bool)
 					}
 					capacityBusy[continuationAttempt{routeFor(spec.Accel), spec.hardwareLoad().height}] = true
-				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(hw.devices()) > 1 {
+				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(hw.devices()) > 1 || spec.hardwareOvercommit {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}
