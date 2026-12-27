@@ -94,21 +94,41 @@ func (m *Manager) recordDecodeFallback(log *slog.Logger, spec runSpec, session, 
 // A pipe writer can run before Start returns and must never wait for the
 // process or take a session lock. Closing ready hands off the first match.
 type decodeCorruption struct {
-	once  sync.Once
-	ready chan struct{}
-	line  string
+	once         sync.Once
+	ready        chan struct{}
+	line         string
+	healthy      atomic.Bool
+	inputCorrupt atomic.Bool
 }
 
 func newDecodeCorruption() *decodeCorruption {
 	return &decodeCorruption{ready: make(chan struct{})}
 }
 
+func (d *decodeCorruption) markHealthy() {
+	if d != nil {
+		d.healthy.Store(true)
+	}
+}
+
+func (d *decodeCorruption) triggerWith(line string) {
+	d.once.Do(func() {
+		d.line = line
+		close(d.ready)
+	})
+}
+
 func (d *decodeCorruption) observe(line string) {
-	if corruptHardwareDecodeLine(line) {
-		d.once.Do(func() {
-			d.line = line
-			close(d.ready)
-		})
+	if hardwareDecodeFaultLine(line) {
+		d.triggerWith(line)
+		return
+	}
+	if inputBitstreamCorruptLine(line) {
+		d.inputCorrupt.Store(true)
+		return
+	}
+	if bitstreamDecodeWarningLine(line) && !d.healthy.Load() && !d.inputCorrupt.Load() {
+		d.triggerWith(line)
 	}
 }
 
@@ -121,17 +141,19 @@ func (d *decodeCorruption) trigger() string {
 	}
 }
 
-func corruptHardwareDecodeLine(line string) bool {
+func (r *run) markDecodeHealthy() {
+	if r != nil && r.decodeCorruption != nil {
+		r.decodeCorruption.markHealthy()
+	}
+}
+
+func hardwareDecodeFaultLine(line string) bool {
 	l := strings.ToLower(line)
 	if strings.Contains(l, "error during qsv decoding") &&
 		(strings.Contains(l, "gpu hang") || strings.Contains(l, "mfx_err_gpu_hang") || strings.Contains(l, "(-21)")) {
 		return true
 	}
-	if strings.Contains(l, "could not find ref with poc") ||
-		strings.Contains(l, "error constructing the frame rps") ||
-		strings.Contains(l, "first slice in a frame missing") ||
-		undecodableSliceNALU(l) ||
-		strings.Contains(l, "hardware accelerator failed") {
+	if strings.Contains(l, "hardware accelerator failed") {
 		return true
 	}
 	// Require decode context for surface errors. Scaling and hardware
@@ -141,6 +163,23 @@ func corruptHardwareDecodeLine(line string) bool {
 	return decoder && (strings.Contains(l, "failed to") && strings.Contains(l, "surface") ||
 		strings.Contains(l, "failed to issue decode") || strings.Contains(l, "picture decode") ||
 		strings.Contains(l, "failed to upload decode") || strings.Contains(l, "failed to upload slices"))
+}
+
+func bitstreamDecodeWarningLine(line string) bool {
+	l := strings.ToLower(line)
+	return strings.Contains(l, "could not find ref with poc") ||
+		strings.Contains(l, "error constructing the frame rps") ||
+		strings.Contains(l, "first slice in a frame missing") ||
+		undecodableSliceNALU(l)
+}
+
+func inputBitstreamCorruptLine(line string) bool {
+	l := strings.ToLower(line)
+	return strings.Contains(l, "invalid as first byte of an ebml number") ||
+		strings.Contains(l, "ebml header parsing failed") ||
+		strings.Contains(l, "invalid nal unit size") ||
+		strings.Contains(l, "error splitting the input into nal units") ||
+		strings.Contains(l, "corrupt input packet")
 }
 
 // HEVC types 32 and up are parameter sets and SEI, not picture data.

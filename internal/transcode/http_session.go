@@ -905,6 +905,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, readErr := input.Read(buf)
 		if n > 0 {
 			started.Store(true)
+			corruption.markHealthy()
 		}
 		if timer != nil {
 			timer.Stop()
