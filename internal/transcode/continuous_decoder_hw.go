@@ -479,6 +479,7 @@ func (d *liveHardwareDecoder) Next(ctx context.Context) (RawFrame, error) {
 		dec := d.current.Load()
 		frame, err := dec.Next(ctx)
 		if err == nil {
+			dec.decodeCorruption.Store(false)
 			d.delivered = true
 			return frame, nil
 		}
