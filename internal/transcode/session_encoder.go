@@ -1644,26 +1644,31 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		}
 		launchAttempted = true
 		proc, err = start()
-		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
-			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
-			!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(preferredHW.devices()) == 1 &&
-			spec.usesHardwarePipeline() && launchCtx.Err() == nil {
-			spec.hardwareOvercommit = true
-			r.spec = spec
-			proc, err = start()
-		}
-		if errors.Is(err, errVAAPIUHDDecodeBusy) {
-			if r.previewTap != nil {
-				r.previewTap.finish(nil)
+		for range 2 {
+			if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+				!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+				!spec.hardwareOvercommit && spec.hardwareReservation == nil && len(preferredHW.devices()) == 1 &&
+				spec.usesHardwarePipeline() && launchCtx.Err() == nil {
+				spec.hardwareOvercommit = true
+				r.spec = spec
+				proc, err = start()
+				continue
 			}
-			runLog.Info("Using software decode while the UHD decoder is busy")
-			spec.SoftwareDecode = true
-			if s.ownedRelay && boundLiveSoftwareDecode(&spec, nil) {
-				runLog.Info("Lowering live video resolution for software decoding", "height", spec.Decision.MaxHeight)
+			if errors.Is(err, errVAAPIUHDDecodeBusy) && !spec.SoftwareDecode {
+				if r.previewTap != nil {
+					r.previewTap.finish(nil)
+				}
+				runLog.Info("Using software decode while the UHD decoder is busy")
+				spec.SoftwareDecode = true
+				if s.ownedRelay && boundLiveSoftwareDecode(&spec, nil) {
+					runLog.Info("Lowering live video resolution for software decoding", "height", spec.Decision.MaxHeight)
+				}
+				r.spec = spec
+				args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
+				proc, err = start()
+				continue
 			}
-			r.spec = spec
-			args, r.previewTap = s.m.appendPreviewTap(spec, buildArgs(spec), runID)
-			proc, err = start()
+			break
 		}
 	}
 	// Run age excludes source preparation, admission and the process start call.
@@ -1742,7 +1747,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 				}
 				if spec.hardwareReservation != nil {
 					hardwareRecovery = true
-				} else if len(hw.devices()) > 1 {
+				} else if len(preferredHW.devices()) > 1 {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}
@@ -1754,7 +1759,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 						capacityBusy = make(map[continuationAttempt]bool)
 					}
 					capacityBusy[continuationAttempt{routeFor(spec.Accel), spec.hardwareLoad().height}] = true
-				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(hw.devices()) > 1 || spec.hardwareOvercommit {
+				} else if errors.Is(err, ErrVAAPIToneCapacity) || len(preferredHW.devices()) > 1 || spec.hardwareOvercommit {
 					if busy == nil {
 						busy = make(map[hardwareRoute]bool)
 					}

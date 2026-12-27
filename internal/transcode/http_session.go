@@ -800,17 +800,22 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		proc, err := start(spec)
-		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
-			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
-			!spec.hardwareOvercommit && len(root.devices()) == 1 &&
-			spec.usesHardwarePipeline() && r.Context().Err() == nil {
-			spec.hardwareOvercommit = true
-			proc, err = start(spec)
-		}
-		if errors.Is(err, errVAAPIUHDDecodeBusy) {
-			s.log.Info("Using software decode while the UHD decoder is busy")
-			spec.SoftwareDecode = true
-			proc, err = start(spec)
+		for range 2 {
+			if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+				!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+				!spec.hardwareOvercommit && len(root.devices()) == 1 &&
+				spec.usesHardwarePipeline() && r.Context().Err() == nil {
+				spec.hardwareOvercommit = true
+				proc, err = start(spec)
+				continue
+			}
+			if errors.Is(err, errVAAPIUHDDecodeBusy) && !spec.SoftwareDecode {
+				s.log.Info("Using software decode while the UHD decoder is busy")
+				spec.SoftwareDecode = true
+				proc, err = start(spec)
+				continue
+			}
+			break
 		}
 		if finishTone != nil {
 			finishTone(proc)

@@ -46,6 +46,7 @@ type continuousDecoder struct {
 	decodeUnsupported   atomic.Bool
 	decodeDeviceFault   atomic.Bool
 	decodeHardwareFault atomic.Bool
+	decodeCorruption    atomic.Bool
 	videoStarved        atomic.Bool
 	// waitingSince is when the assembler began waiting for one stream (unix
 	// ns, 0 while not waiting); other is the queue of the stream it is not
@@ -214,6 +215,9 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 			reason := liveHardwareFault(line)
 			if (hardwareInitCheck{device: true}).failed(line) {
 				d.decodeDeviceFault.Store(true)
+			}
+			if strings.Contains(strings.ToLower(line), "hardware accelerator failed to decode") {
+				d.decodeCorruption.Store(true)
 			}
 			unsupported := unsupportedHardwareDecode(line)
 			if unsupported {
