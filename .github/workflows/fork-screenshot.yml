@@ -1,0 +1,71 @@
+name: Fork Screenshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to screenshot
+        required: true
+        type: string
+        default: pr/cluster-egress-routes
+
+permissions:
+  contents: read
+
+jobs:
+  screenshot:
+    name: Capture Cluster screenshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install web dependencies
+        run: pnpm --dir web install --frozen-lockfile
+      - name: Install Playwright Chromium
+        run: |
+          npm --prefix /tmp/pw install --no-save playwright
+          /tmp/pw/node_modules/.bin/playwright install --with-deps chromium
+      - name: Capture Cluster Nodes table
+        env:
+          NODE_PATH: /tmp/pw/node_modules
+        run: |
+          set -euo pipefail
+          pnpm --dir web run dev:mock -- --host 127.0.0.1 --port 5173 >/tmp/vite.log 2>&1 &
+          VITE_PID=$!
+          trap "kill $VITE_PID 2>/dev/null || true" EXIT
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:5173/ether/ >/dev/null; then break; fi
+            sleep 1
+          done
+          node - <<'EOF'
+          const { chromium } = require("playwright");
+          (async () => {
+            const browser = await chromium.launch();
+            const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+            await page.goto("http://127.0.0.1:5173/ether/cluster?cluster", { waitUntil: "networkidle" });
+            await page.getByRole("tab", { name: "Nodes" }).click();
+            await page.getByText("Live TV, Debrid · 198.51.100.20").waitFor({ timeout: 20000 });
+            await page.getByText("Default · 203.0.113.7").first().waitFor({ timeout: 20000 });
+            await page.waitForTimeout(500);
+            await page.screenshot({ path: "cluster-egress-nodes.png", fullPage: false });
+            await browser.close();
+          })().catch((err) => {
+            console.error(err);
+            process.exit(1);
+          });
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cluster-egress-nodes
+          path: cluster-egress-nodes.png
