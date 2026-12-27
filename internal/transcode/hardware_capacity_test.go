@@ -230,7 +230,7 @@ func TestLiveDecoderUpstreamFailureDoesNotCoolDownGPU(t *testing.T) {
 	gate := &hardwareCapacity{}
 	log := slog.New(slog.DiscardHandler)
 	runner := hardwareRunner{gate: gate, log: log}
-	d := &continuousDecoder{hardwareFault: make(chan struct{}), stderr: newTailBuffer(40)}
+	d := &continuousDecoder{hardwareFault: make(chan struct{})}
 	cmd := Command{
 		Args:               []string{"-hwaccel", "vaapi", "-vaapi_device", "/dev/dri/renderD128"},
 		hardwareDevice:     "/dev/dri/renderD128",
@@ -284,7 +284,7 @@ func TestLiveDecoderHardwareFaultCoolsDownOnce(t *testing.T) {
 	var buf syncBuffer
 	log := slog.New(slog.NewTextHandler(&buf, nil))
 	runner := hardwareRunner{gate: gate, log: log}
-	d := &continuousDecoder{hardwareFault: make(chan struct{}), stderr: newTailBuffer(40)}
+	d := &continuousDecoder{hardwareFault: make(chan struct{})}
 	d.decodeHardwareFault.Store(true)
 	d.faultReason = "The graphics hardware could not decode this video"
 	close(d.hardwareFault)
@@ -309,7 +309,7 @@ func TestLiveDecoderHardwareFaultCoolsDownOnce(t *testing.T) {
 
 	closedDone := make(chan struct{})
 	close(closedDone)
-	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}}
+	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}, stderr: newTailBuffer(40)}
 	d.frames = make(chan RawFrame)
 	close(d.frames)
 	d.readErr = child.err
