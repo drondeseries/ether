@@ -223,7 +223,9 @@ func TestLiveDecoderUpstreamFailureDoesNotCoolDownGPU(t *testing.T) {
 	}
 
 	// Verify liveHardwareDecoder.Next does not reject the GPU route on upstream exit.
-	d.continuousProcess = &continuousProcess{proc: p, done: p.Done(), err: child.err, cancel: func() {}}
+	closedDone := make(chan struct{})
+	close(closedDone)
+	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}}
 	d.frames = make(chan RawFrame)
 	close(d.frames)
 	d.readErr = child.err
@@ -271,16 +273,19 @@ func TestLiveDecoderHardwareFaultCoolsDownOnce(t *testing.T) {
 	close(child.done)
 	<-p.Done()
 
-	d.continuousProcess = &continuousProcess{proc: p, done: p.Done(), err: child.err, cancel: func() {}}
+	closedDone := make(chan struct{})
+	close(closedDone)
+	d.continuousProcess = &continuousProcess{ctx: t.Context(), proc: p, done: closedDone, err: child.err, cancel: func() {}}
 	d.frames = make(chan RawFrame)
 	close(d.frames)
 	d.readErr = child.err
 	lhd := &liveHardwareDecoder{
-		manager: &Manager{log: log, runner: runner},
-		hw:      &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"}},
-		accel:   core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"},
-		life:    t.Context(),
-		request: DecoderRequest{LiveDecode: &LiveDecodeState{}},
+		manager:   &Manager{log: log, runner: runner},
+		hw:        &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"}},
+		accel:     core.HWAccel{Name: AccelVAAPI, Device: "/dev/dri/renderD128"},
+		life:      t.Context(),
+		request:   DecoderRequest{LiveDecode: &LiveDecodeState{}},
+		delivered: true,
 	}
 	lhd.current.Store(d)
 	_, _ = lhd.Next(t.Context())

@@ -189,7 +189,7 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 	cmd := Command{Path: st.ffmpeg, Args: args, hardwareDevice: st.hw.Device}
 	if len(hardware.input) != 0 {
 		cmd.hardwareBackend = st.hw.Name
-		cmd.hardwareDecodeOnly, cmd.hardwareTry, cmd.hardwareOvercommit = true, true, true
+		cmd.hardwareDecodeOnly, cmd.hardwareTry, cmd.hardwareOvercommit = true, true, hardware.hardwareOvercommit
 		cmd.hardwareLoad.amdUHDDecode = st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo)
 		cmd.hardwareRejectedParameters = func() bool {
 			// Upstream HTTP errors, disconnects, and format-unsupported exits say

@@ -805,6 +805,13 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			spec.SoftwareDecode = true
 			proc, err = start(spec)
 		}
+		if (errors.Is(err, errHardwareCapacity) || errors.Is(err, errHardwareCoolingDown)) &&
+			!errors.Is(err, errVAAPIUHDDecodeBusy) && !errors.Is(err, ErrVAAPIToneCapacity) &&
+			!spec.hardwareOvercommit && len(root.devices()) == 1 &&
+			spec.usesHardwarePipeline() && r.Context().Err() == nil {
+			spec.hardwareOvercommit = true
+			proc, err = start(spec)
+		}
 		if finishTone != nil {
 			finishTone(proc)
 		}
