@@ -592,7 +592,9 @@ func (d *liveHardwareDecoder) RetrySlowLiveVideo() (requested, hardwareTrial boo
 	if !d.manager.liveDecodeFallback(d.request, d.accel, slowLiveDecodeReason, "") {
 		return false, false
 	}
-	d.manager.liveDecodeSpeeds.remember(dec.liveSpeedKey)
+	// Scope slow-decode fallback to this active grant only. Persisting a
+	// multi-day format jail locks capable GPUs onto the CPU after transient
+	// host/GC stalls and never re-tests hardware unless the CPU also struggles.
 	return true, false
 }
 

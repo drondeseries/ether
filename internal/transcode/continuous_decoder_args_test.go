@@ -27,73 +27,38 @@ func TestLiveSlowHardwareDecoderLatchesCPUForItsGrant(t *testing.T) {
 	}
 }
 
-func TestLiveSlowHardwareDecoderRemembersSourceFormat(t *testing.T) {
+func TestLiveSlowHardwareDecoderDoesNotPersistFormatJail(t *testing.T) {
 	manager := &Manager{}
 	hw := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Device: "gpu0"}}
 	video := core.StreamInfo{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "tt"}
 	request := DecoderRequest{InputVideo: &video, LiveDecode: &LiveDecodeState{}}
 	d := &liveHardwareDecoder{manager: manager, request: request}
 	d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{}), liveSpeedKey: liveSpeedKey(hw, request)})
-	if requested, _ := d.RetrySlowLiveVideo(); !requested {
-		t.Fatal("expected a slow hardware report")
+	if requested, _ := d.RetrySlowLiveVideo(); !requested || request.LiveDecode.FallbackReason() == "" {
+		t.Fatal("expected a slow hardware report to latch CPU for the active grant")
 	}
 	retune := request
 	retune.LiveDecode = &LiveDecodeState{}
-	if !manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
-		t.Fatal("a new grant lost the previous hardware speed decision")
-	}
-	for _, other := range []core.StreamInfo{
-		{Codec: "h264", Width: 1920, Height: 1080, FieldOrder: "tt"},
-		{Codec: "mpeg2video", Width: 1280, Height: 720, FieldOrder: "tt"},
-		{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "progressive"},
-		{Codec: "mpeg2video", Width: 1920, Height: 1080, FieldOrder: "unknown"},
-	} {
-		retune.InputVideo = &other
-		if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
-			t.Fatalf("a different source format inherited the fallback: %+v", other)
-		}
-	}
-	retune.InputVideo = &video
-	otherGPU := &hardwareState{hw: core.HWAccel{Name: AccelQSV, Device: "gpu1"}}
-	if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(otherGPU, retune)) {
-		t.Fatal("another GPU inherited the fallback")
+	if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
+		t.Fatal("a new grant inherited a persisted slow-decode GPU jail")
 	}
 }
 
-func TestLiveSlowHardwareDecoderRemembersInputWithUnknownScan(t *testing.T) {
+func TestLiveSlowHardwareDecoderDoesNotPersistInputJailWithUnknownScan(t *testing.T) {
 	manager := &Manager{}
 	hw := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI, Device: "gpu0"}}
 	video := core.StreamInfo{Codec: "h264", Width: 1920, Height: 1080}
 	request := DecoderRequest{SessionID: "broadcast-channel-admit-first", InputVideo: &video, LiveInputKey: "station-input", LiveDecode: &LiveDecodeState{}}
 	d := &liveHardwareDecoder{manager: manager, request: request}
 	d.current.Store(&continuousDecoder{hardwareFault: make(chan struct{}), liveSpeedKey: liveSpeedKey(hw, request)})
-	if requested, trial := d.RetrySlowLiveVideo(); !requested || trial {
-		t.Fatal("slow hardware should request CPU decoding")
+	if requested, trial := d.RetrySlowLiveVideo(); !requested || trial || request.LiveDecode.FallbackReason() == "" {
+		t.Fatal("slow hardware should request CPU decoding for the active grant")
 	}
 	retune := request
 	retune.SessionID = "broadcast-channel-admit-second"
 	retune.LiveDecode = &LiveDecodeState{}
-	key := liveSpeedKey(hw, retune)
-	if !manager.liveDecodeSpeeds.wasSlow(key) {
-		t.Fatal("a new grant for the same input lost the decision")
-	}
-	smaller, interlaced := video, video
-	smaller.Height = 720
-	interlaced.FieldOrder = "tt"
-	for _, tc := range []struct {
-		name, input string
-		video       *core.StreamInfo
-	}{
-		{"backup input", "backup-input", &video},
-		{"missing input key", "", &video},
-		{"changed dimensions", retune.LiveInputKey, &smaller},
-		{"known scan type", retune.LiveInputKey, &interlaced},
-	} {
-		different := retune
-		different.LiveInputKey, different.InputVideo = tc.input, tc.video
-		if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, different)) {
-			t.Errorf("%s reused the decision", tc.name)
-		}
+	if manager.liveDecodeSpeeds.wasSlow(liveSpeedKey(hw, retune)) {
+		t.Fatal("a new grant for the same input inherited a persisted slow-decode GPU jail")
 	}
 }
 
