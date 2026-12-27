@@ -101,6 +101,9 @@ func (c *decodeProbeCache) loadResult(k decodeKey) (bool, string, capabilityRetr
 	}
 	retry.at = time.Unix(retryAt, 0)
 	ok := supported != 0
+	if !ok && reason == "sample size or color transfer verification failed" {
+		return false, "", capabilityRetry{}, false
+	}
 	return ok, "stored: " + reason, retry, ok || c.now().Before(retry.at)
 }
 

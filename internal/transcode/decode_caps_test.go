@@ -443,3 +443,26 @@ func TestSourceDecodeRefused(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeStoreIgnoresStaleTransferVerificationFailure(t *testing.T) {
+	db := store.OpenTest(t)
+	now := time.Now()
+	c := &decodeProbeCache{
+		ctx:   t.Context(),
+		db:    db,
+		build: "test-build",
+		now:   func() time.Time { return now },
+	}
+	staleKey := decodeKey{operation: "decode", variant: "2160p:hdr", accel: AccelQSV, codec: "hevc", profile: "main 10", pixel: "yuv420p10le", depth: 10}
+	realKey := decodeKey{operation: "decode", variant: "1080p", accel: AccelQSV, codec: "h264", profile: "high 10", pixel: "yuv420p10le", depth: 10}
+	retry := capabilityRetry{at: now.Add(time.Hour), attempts: 1}
+	c.saveResult(staleKey, false, "sample size or color transfer verification failed", retry)
+	c.saveResult(realKey, false, "hardware decode/download probe failed: unsupported (-3)", retry)
+
+	if _, _, _, ok := c.loadResult(staleKey); ok {
+		t.Fatal("stale transfer verification failure was returned from cache instead of re-probing")
+	}
+	if got, _, _, ok := c.loadResult(realKey); !ok || got {
+		t.Fatalf("real hardware failure cache hit = (%v, ok=%v), want (false, ok=true)", got, ok)
+	}
+}
