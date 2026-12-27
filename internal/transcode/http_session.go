@@ -750,7 +750,11 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		pr, pw := io.Pipe()
 		stderr := newTailBuffer(40)
-		corruption := newDecodeCorruption()
+		videoStream := -1
+		if v := spec.Info.Video(); v != nil {
+			videoStream = v.Index
+		}
+		corruption := newDecodeCorruption(videoStream)
 		var hwDecode bool
 		var args []string
 		var hardwareInit hardwareInitCheck
@@ -905,7 +909,6 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		n, readErr := input.Read(buf)
 		if n > 0 {
 			started.Store(true)
-			corruption.markHealthy()
 		}
 		if timer != nil {
 			timer.Stop()
@@ -928,7 +931,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				},
 			}
 			if spec.usesHW() {
-				copyErr = copyHTTPMatroska(fw, io.MultiReader(bytes.NewReader(buf[:n]), input))
+				copyErr = copyHTTPMatroskaNotify(fw, io.MultiReader(bytes.NewReader(buf[:n]), input), corruption.markHealthy)
 			} else {
 				_, copyErr = fw.Write(buf[:n])
 				if copyErr == nil && readErr == nil {

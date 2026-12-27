@@ -97,12 +97,13 @@ type decodeCorruption struct {
 	once         sync.Once
 	ready        chan struct{}
 	line         string
+	videoStream  int
 	healthy      atomic.Bool
 	inputCorrupt atomic.Bool
 }
 
-func newDecodeCorruption() *decodeCorruption {
-	return &decodeCorruption{ready: make(chan struct{})}
+func newDecodeCorruption(videoStream int) *decodeCorruption {
+	return &decodeCorruption{ready: make(chan struct{}), videoStream: videoStream}
 }
 
 func (d *decodeCorruption) markHealthy() {
@@ -123,7 +124,7 @@ func (d *decodeCorruption) observe(line string) {
 		d.triggerWith(line)
 		return
 	}
-	if inputBitstreamCorruptLine(line) {
+	if inputBitstreamCorruptLine(line, d.videoStream) {
 		d.inputCorrupt.Store(true)
 		return
 	}
@@ -173,13 +174,51 @@ func bitstreamDecodeWarningLine(line string) bool {
 		undecodableSliceNALU(l)
 }
 
-func inputBitstreamCorruptLine(line string) bool {
+func inputBitstreamCorruptLine(line string, videoStream int) bool {
 	l := strings.ToLower(line)
-	return strings.Contains(l, "invalid as first byte of an ebml number") ||
+	if strings.Contains(l, "invalid as first byte of an ebml number") ||
 		strings.Contains(l, "ebml header parsing failed") ||
 		strings.Contains(l, "invalid nal unit size") ||
-		strings.Contains(l, "error splitting the input into nal units") ||
-		strings.Contains(l, "corrupt input packet")
+		strings.Contains(l, "error splitting the input into nal units") {
+		return true
+	}
+	stream, ok := corruptPacketStreamIndex(l)
+	if !ok {
+		return false
+	}
+	return videoStream < 0 || stream < 0 || stream == videoStream
+}
+
+func corruptPacketStreamIndex(l string) (int, bool) {
+	if _, rest, ok := strings.Cut(l, "corrupt input packet"); ok {
+		if _, after, hasStream := strings.Cut(rest, "in stream "); hasStream {
+			if n, parsed := parseLeadingInt(after); parsed {
+				return n, true
+			}
+		}
+		return -1, true
+	}
+	if _, rest, ok := strings.Cut(l, "packet corrupt ("); ok {
+		if _, after, hasStream := strings.Cut(rest, "stream = "); hasStream {
+			if n, parsed := parseLeadingInt(after); parsed {
+				return n, true
+			}
+		}
+		return -1, true
+	}
+	return -1, false
+}
+
+func parseLeadingInt(s string) (int, bool) {
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s[:end])
+	return n, err == nil
 }
 
 // HEVC types 32 and up are parameter sets and SEI, not picture data.

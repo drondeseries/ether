@@ -20,7 +20,7 @@ func TestHardwareDecodeCorruption(t *testing.T) {
 		"[hevc @ 0x1] Failed to issue decode: 1 (operation failed)",
 		"[hevc_qsv @ 0x1] Error during QSV decoding.: GPU Hang (-21)",
 	} {
-		guard := newDecodeCorruption()
+		guard := newDecodeCorruption(0)
 		guard.observe("[dca @ 0x1] Error submitting packet")
 		guard.observe("[hevc_vaapi @ 0x1] Failed to allocate encode surface")
 		guard.observe("[hevc @ 0x1] Skipping invalid undecodable NALU: 39")
@@ -54,10 +54,11 @@ func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
 		"[hevc @ 0x1] Error splitting the input into NAL units.",
 		"[matroska,webm @ 0x1] EBML header parsing failed",
 		"[in#0/matroska,webm @ 0x1] corrupt input packet in stream 0",
+		"[in#0/mpegts @ 0x1] Packet corrupt (stream = 0, dts = 12345), dropping it.",
 	}
 
 	t.Run("mid-run healthy decode ignores bitstream warnings", func(t *testing.T) {
-		guard := newDecodeCorruption()
+		guard := newDecodeCorruption(0)
 		guard.markHealthy()
 		for _, line := range bitstreamWarnings {
 			guard.observe(line)
@@ -69,7 +70,7 @@ func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
 
 	t.Run("mid-run healthy decode still triggers on hardware faults", func(t *testing.T) {
 		for _, fault := range hardwareFaults {
-			guard := newDecodeCorruption()
+			guard := newDecodeCorruption(0)
 			guard.markHealthy()
 			for _, line := range bitstreamWarnings {
 				guard.observe(line)
@@ -83,7 +84,7 @@ func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
 
 	t.Run("startup input corruption suppresses follow-on bitstream warnings", func(t *testing.T) {
 		for _, inputErr := range inputCorruptionLines {
-			guard := newDecodeCorruption()
+			guard := newDecodeCorruption(0)
 			guard.observe(inputErr)
 			for _, line := range bitstreamWarnings {
 				guard.observe(line)
@@ -94,12 +95,44 @@ func TestHardwareDecodeCorruptionHealthyAndInputCorrupt(t *testing.T) {
 		}
 	})
 
+	t.Run("unrelated stream packet corruption does not suppress video warnings", func(t *testing.T) {
+		for _, inputErr := range []string{
+			"[in#0/matroska,webm @ 0x1] corrupt input packet in stream 1",
+			"[in#0/mpegts @ 0x1] Packet corrupt (stream = 1, dts = 12345), dropping it.",
+		} {
+			guard := newDecodeCorruption(0)
+			guard.observe(inputErr)
+			warn := "[hevc @ 0x1] Could not find ref with POC 42"
+			guard.observe(warn)
+			if got := guard.trigger(); got != warn {
+				t.Errorf("input corruption %q suppressed unrelated video warning: got %q, want %q", inputErr, got, warn)
+			}
+		}
+	})
+
+	t.Run("packet corruption matches non-zero video stream index", func(t *testing.T) {
+		match := newDecodeCorruption(2)
+		match.observe("[in#0/mpegts @ 0x1] Packet corrupt (stream = 2, dts = 12345), dropping it.")
+		match.observe("[hevc @ 0x1] Could not find ref with POC 42")
+		if got := match.trigger(); got != "" {
+			t.Errorf("matching video stream packet corruption did not suppress warning: %q", got)
+		}
+
+		other := newDecodeCorruption(2)
+		other.observe("[in#0/mpegts @ 0x1] Packet corrupt (stream = 0, dts = 12345), dropping it.")
+		warn := "[hevc @ 0x1] Could not find ref with POC 42"
+		other.observe(warn)
+		if got := other.trigger(); got != warn {
+			t.Errorf("non-matching stream packet corruption suppressed warning: got %q, want %q", got, warn)
+		}
+	})
+
 	t.Run("startup input corruption still triggers on hardware faults", func(t *testing.T) {
 		for _, fault := range []string{
 			"[h264 @ 0x1] hardware accelerator failed to decode picture",
 			"[hevc @ 0x1] Failed to sync surface 0x7",
 		} {
-			guard := newDecodeCorruption()
+			guard := newDecodeCorruption(0)
 			guard.observe("[hevc @ 0x1] Invalid NAL unit size (0 > 133550).")
 			guard.observe("[hevc @ 0x1] Could not find ref with POC 42")
 			guard.observe(fault)
