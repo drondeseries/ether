@@ -41,13 +41,22 @@ jobs:
           NODE_PATH: /tmp/pw/node_modules
         run: |
           set -euo pipefail
-          pnpm --dir web run dev:mock -- --host 127.0.0.1 --port 5173 >/tmp/vite.log 2>&1 &
+          pnpm --dir web exec vite --mode mock --host 127.0.0.1 --port 5173 >/tmp/vite.log 2>&1 &
           VITE_PID=$!
           trap "kill $VITE_PID 2>/dev/null || true" EXIT
+          READY=0
           for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:5173/ether/ >/dev/null; then break; fi
+            if curl -sf http://127.0.0.1:5173/ether/ >/dev/null; then
+              READY=1
+              break
+            fi
             sleep 1
           done
+          if [ "$READY" != "1" ]; then
+            echo "Vite did not start on 127.0.0.1:5173:"
+            cat /tmp/vite.log
+            exit 1
+          fi
           node - <<'EOF'
           const { chromium } = require("playwright");
           (async () => {
