@@ -18,8 +18,9 @@ func TestReplacementIsAdmittedBeforeTheFilmEnds(t *testing.T) {
 		refused  bool
 	}{
 		{name: "room for one film, which runs", occupied: integratedEncodeBudget - 4, runs: true},
-		{name: "others have the card", occupied: integratedEncodeBudget, change: func(r *core.HLSRequest) { r.QualityPinned = true }, refused: true},
-		{name: "others have the card, any size will do", occupied: integratedEncodeBudget, refused: true},
+		// Single-GPU overcommit (#2081) admits replacement alongside full budget.
+		{name: "others have the card", occupied: integratedEncodeBudget, change: func(r *core.HLSRequest) { r.QualityPinned = true }},
+		{name: "others have the card, any size will do", occupied: integratedEncodeBudget},
 		{name: "a smaller size fits beside the others", occupied: integratedEncodeBudget - 4},
 		{name: "a picture that is only copied", occupied: integratedEncodeBudget, change: func(r *core.HLSRequest) { r.Decision.VideoCopy = true }},
 	} {

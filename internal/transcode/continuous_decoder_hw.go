@@ -425,7 +425,10 @@ func (d *continuousDecoder) said() string {
 	if i := slices.Index(d.args, "-i"); i >= 0 && i+1 < len(d.args) {
 		input = d.args[i+1]
 	}
-	text := d.stderr.String()
+	text := ""
+	if d.stderr != nil {
+		text = d.stderr.String()
+	}
 	select {
 	case <-d.hardwareFault:
 		text += "\n" + (redactingRunner{input: input}).redact(d.faultLine)
